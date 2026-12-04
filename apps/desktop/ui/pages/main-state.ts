@@ -3,7 +3,7 @@ import type { AttachmentInfo, BetaInfo, Device, FocusInfo, FolderCandidate, Fold
 import type { ParseResult } from "../lib/parse";
 import { $ } from "@shared/util";
 
-export type View = "today" | "reminders" | "notes" | "settings" | "trash";
+export type View = "today" | "reminders" | "notes" | "otp" | "settings" | "trash";
 
 /** 同步页正在走的流程（选方式 → 选文件夹 → 第一台 / 加入，或者配对服务器；
  *  叮咪同步：填兑换码开通 official → 设同步密码 setup → 保存恢复码，或者用恢复码找回 recover）；没在走时是 null */
@@ -27,7 +27,7 @@ export const S = {
   atts: new Map<string, AttachmentInfo>(),
   reminders: [] as Reminder[],
   notes: [] as Note[],
-  trash: { reminders: [], notes: [] } as Trash,
+  trash: { reminders: [], notes: [], otps: [] } as Trash,
   inbox: [] as InboxEntry[],
   devices: [] as Device[],
   /** 正在用「整理一下」处理的手机收件箱（可能是「全部整理」的几条），保存后标为已处理 */
@@ -43,7 +43,7 @@ export const S = {
   focus: { manual: false, auto: false, active: false, held: 0 } as FocusInfo,
   view: "today" as View,
   /** 提醒页上面切的：还没做的 / 周期 / 做完的 */
-  rMode: "todo" as "todo" | "undated" | "cycle" | "done",
+  rMode: "todo" as "todo" | "cycle" | "done",
   /** 侧栏点了哪个提醒分类（只看这一类），null 是全部 */
   rTag: null as Tag | null,
   q: "",
@@ -77,6 +77,8 @@ export const hooks = {
   afterSave: () => {},
   /** 检查更新的结果变了：顶上的横幅、「关于」那页 */
   renderUpdate: () => {},
+  /** 底下中间那条小提示（2FA 页这些拆出去的模块用） */
+  say: (_msg: string) => {},
 };
 
 // ---------- 弹窗（设置里那些：换密码、恢复码、导出、恢复……；#modal 是一层 .scrim，里面放 .dialog） ----------

@@ -82,6 +82,14 @@ img.ic { object-fit: contain; border-radius: 0; }
 .fhead .lucide { width: 13px; height: 13px; flex: none; }
 .fbtn { padding: 0; border: 0; background: none; color: var(--accent-ink); font: inherit; cursor: pointer; }
 .fbtn:hover { text-decoration: underline; }
+/* 2FA（需求-1.x 第 46 节）：名字第一个字的小方块、验证码、倒计时圈 */
+.r.otp { min-height: 54px; }
+.r .t small.ac { color: var(--ink-3); font-weight: 400; font-size: calc(12px * var(--fs)); margin-left: 6px; }
+.r .code { flex: none; font-weight: 700; font-size: calc(20px * var(--fs)); font-variant-numeric: tabular-nums; letter-spacing: .04em; white-space: nowrap; }
+.r .code.soon, .r .s.soon { color: var(--warn); }
+.ic.otp { background: color-mix(in srgb, var(--tc-green) 16%, var(--surf)); color: var(--tc-green); }
+.saved .acts { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.saved .m p { margin: 2px 0 0; color: var(--ink-2); font-size: calc(12.5px * var(--fs)); white-space: normal; }
 .r.big { min-height: 58px; }
 .r.big .t { font-size: calc(20px * var(--fs)); font-weight: 700; font-variant-numeric: tabular-nums; }
 /* 笔记分类：style="--c: var(--tc-amber)" */

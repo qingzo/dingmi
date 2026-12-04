@@ -191,7 +191,8 @@ function importedPackages() {
         if (ent.name !== "node_modules" && ent.name !== "dist") walk(p);
       } else if (/\.(ts|mts|js|mjs|html|css)$/.test(ent.name) && !FRONT_SKIP.some((re) => re.test(p))) {
         const src = fs.readFileSync(p, "utf8");
-        for (const m of src.matchAll(/(?:from\s*|import\s*\(?\s*|@import\s+)["']([^"'.\/][^"']*)["']/g)) {
+        // import 前面不能是字母、- _ 和引号："otp-import"、"otp_backup_import" 这类字符串不是 import
+        for (const m of src.matchAll(/(?:from\s*|(?<![\w\-"'#$.])import\s*\(?\s*|@import\s+)["']([^"'.\/][^"']*)["']/g)) {
           const spec = m[1];
           if (spec.startsWith("node:") || spec.startsWith("@shared")) continue;
           const parts = spec.split("/");

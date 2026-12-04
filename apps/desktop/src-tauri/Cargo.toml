@@ -1,6 +1,6 @@
 [package]
 name = "dingmi"
-version = "1.0.13"
+version = "1.0.15"
 description = "叮咪：免费开源的 Windows 效率工具（提醒、笔记、启动器）"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -44,6 +44,10 @@ pinyin = "0.10"
 png = "0.18"
 # 叮咪同步的套餐限单个图片多大：超过的压一份小的再传（只要 JPEG、PNG，tauri 本来就带着 image）
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# 2FA（需求-1.x 第 46 节）：算验证码（HMAC-SHA1/256/512），认粘进来的二维码截图
+hmac = "0.12"
+sha1 = "0.10"
+rqrr = { version = "0.11", default-features = false }
 # 一键导出：打包成 zip，只要 deflate 压缩
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # 导出、恢复时选位置和文件

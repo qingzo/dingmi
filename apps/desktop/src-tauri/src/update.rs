@@ -210,6 +210,10 @@ async fn fetch_info(client: &reqwest::Client, url: &str) -> Result<Info, String>
         .ok()
         .filter(|r| r.status().is_success())
         .ok_or(OFFLINE)?;
+    // 顺便记下服务器的时间：2FA 的验证码要靠电脑时间准（需求-1.x 第 46 节）
+    if let Some(d) = resp.headers().get(reqwest::header::DATE).and_then(|v| v.to_str().ok()) {
+        crate::otp::note_server_time(d);
+    }
     let text = resp.text().await.map_err(|_| OFFLINE)?;
     let mut info = parse_info(&text)?;
     trust_meta(pubkey_line(PUBKEY_FILE), &mut info);

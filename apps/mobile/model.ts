@@ -65,6 +65,8 @@ export interface SAttachment {
   name?: string;
   /** 叮咪同步的套餐不传它（太大）：原文件只在这台设备上（设备编号），服务器上没有 */
   only_on?: string | null;
+  /** 挂在哪条待办上（电脑端 1.0.15 加的，需求-1.x 第 47.1 节）；和 note_uid 只会有一个 */
+  reminder_uid?: string | null;
 }
 
 /** 叮咪同步的套餐对单个图片、单个文件的限额（服务器 /m/api/limits 说的，字节；null 不限） */
@@ -84,12 +86,32 @@ export interface SShared {
   value: string;
 }
 
+/** 2FA（1.0.14 加的，需求-1.x 第 46 节）：字段和电脑端 sync/records.rs 的 SOtp 一样 */
+export interface SOtp {
+  uid: string;
+  name: string;
+  acct: string;
+  /** Base32 密钥（大写、没有空格和 =） */
+  secret: string;
+  digits: number;
+  period: number;
+  algo: string;
+  pinned: boolean;
+  /** 电脑上「2FA」页拖出来的顺序 */
+  pos: number;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  purged: boolean;
+}
+
 /** 解密后的一条记录：{"k": 类型, "d": 内容}。手机上用不到的类型（收件箱、设备）原样留着不碰 */
 export type Payload =
   | { k: "reminder"; d: SReminder }
   | { k: "note"; d: SNote }
   | { k: "attachment"; d: SAttachment }
   | { k: "shared"; d: SShared }
+  | { k: "otp"; d: SOtp }
   | { k: "inbox" | "device"; d: { uid: string; name?: string } };
 
 export interface TagDef {
@@ -103,11 +125,7 @@ export const DEFAULT_NOTE_CATS: TagDef[] = [
   { id: "toread", name: "待看", color: "orange" },
   { id: "idea", name: "灵感", color: "purple" },
   { id: "ref", name: "资料", color: "teal" },
-  { id: "rpic", name: "提醒附图", color: "gray" },
 ];
-
-/** 放提醒图片的笔记分类（1.0.13 加的，需求-1.x 第 45 节）：「全部」里默认不显示 */
-export const PIC_CAT = "rpic";
 
 export const DEFAULT_TAGS: TagDef[] = [
   { id: "work", name: "工作", color: "blue" },

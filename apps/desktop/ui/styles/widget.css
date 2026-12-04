@@ -179,3 +179,9 @@ body.glass.moving .wg { outline-offset: -4px; }
 body.moving .wg * { pointer-events: none; }
 .movebar { display: flex; align-items: center; justify-content: center; gap: 6px; width: fit-content; margin: 14px auto 0; padding: 4px 4px 4px 12px; border-radius: var(--r-pill); background: var(--surf); box-shadow: var(--sh-2); font-size: calc(12px * var(--fs)); color: var(--ink-2); cursor: move; }
 body.glass .movebar { margin: 0 auto 10px; box-shadow: none; background: transparent; }
+/* 输入框里粘的截图（需求-1.x 第 47.2 节）：地方小，只写几张 */
+.wpics { display: flex; align-items: center; gap: 4px; margin-top: 6px; padding-left: 4px; font-size: calc(11.5px * var(--fs)); color: var(--accent-ink); }
+.wpics[hidden] { display: none; }
+.wpics .lucide { width: 13px; height: 13px; }
+.wpics .lnk { margin-left: 4px; padding: 0; border: 0; background: none; color: var(--ink-3); font-size: inherit; cursor: pointer; }
+.wpics .lnk:hover { color: var(--ink); }

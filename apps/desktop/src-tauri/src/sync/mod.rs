@@ -11,7 +11,7 @@
 //! 另外可以开一份「备份」（backup.rs），只往另一个文件夹里写，和同步方式互不影响。
 
 pub mod backup;
-mod crypto;
+pub(crate) mod crypto;
 mod engine;
 mod folder;
 mod inbox;

@@ -28,6 +28,8 @@ export interface Repeat {
   month?: number;
   /** 每月第几个周几：1–5，-1 最后一个。0.2 加的 */
   nth?: number;
+  /** 每月选了好几天：1–31，32 是最后一天；只选一天时空着、用 monthday。1.0.15 加的（需求-1.x 第 47.4 节） */
+  monthdays?: number[];
 }
 
 export interface Reminder {
@@ -65,4 +67,6 @@ export interface Reminder {
   started_at?: string | null;
   /** 上次完成时从开始做到完成用了几秒 */
   used_sec?: number | null;
+  /** 这条待办自己带的图片（附件的文件名，按加的先后，需求-1.x 第 47.1 节）。电脑端从数据库查出来给界面，存的时候不看它 */
+  pics?: string[];
 }

@@ -25,6 +25,7 @@
         <button class="nv" data-view="today" data-ic="sun" data-tt="today"><span class="lb" data-t="today"></span><span class="n hot num" id="n-today"></span></button>
         <button class="nv" data-view="reminders" data-ic="bell" data-tt="reminders"><span class="lb" data-t="reminders"></span><span class="n num" id="n-rem"></span></button>
         <button class="nv" data-view="notes" data-ic="notebook-pen" data-tt="notes"><span class="lb" data-t="notes"></span><span class="n num" id="n-notes"></span></button>
+        <button class="nv" data-view="otp" data-ic="shield-check" data-tt="otp"><span class="lb" data-t="otp"></span><span class="n num" id="n-otp"></span></button>
         <div class="sb-sec" id="tags-sec"><span data-t="tagsSec"></span><button id="tags-edit" data-ic="pencil" data-tt="tagsEdit"></button></div>
         <div class="sb-cats" id="side-tags"></div>
         <!-- 在笔记本页换成笔记文件夹（需求-1.x 第 45.3 节） -->
@@ -47,6 +48,7 @@
           <div class="vh"><h3 id="greet"></h3><span class="sub" id="today-sub"></span><span class="sp"></span><button class="btn" id="manual" data-ic="plus"><span data-t="newRem"></span></button></div>
           <div class="vb">
             <label class="capt"><span class="ci" data-ic="sparkles"></span><textarea id="cap" rows="1" data-tp="capPh" data-tt="capLabel"></textarea><span class="hint" id="cap-hint"></span></label>
+            <div class="cappics" id="cap-pics" hidden></div>
             <div class="pp" id="parse" hidden></div>
             <!-- 上手清单（需求-0.2 第 5.2 节）放在这里，引导做好后填 -->
             <div class="onb" id="onb" hidden></div>
@@ -58,17 +60,19 @@
         <!-- 提醒 -->
         <section class="pg" data-view="reminders" hidden>
           <div class="vh"><h3 data-t="reminders"></h3><span id="rem-tag"></span><span class="sub" id="rem-sub"></span><span class="sp"></span>
-            <div class="seg" id="rmode"><button data-rmode="todo" data-t="rmTodo"></button><button data-rmode="undated" data-t="rmUndated"></button><button data-rmode="cycle" data-t="rmCycle"></button><button data-rmode="done" data-t="rmDone"></button></div>
+            <div class="seg" id="rmode"><button data-rmode="todo" data-t="rmTodo"></button><button data-rmode="cycle" data-t="rmCycle"></button><button data-rmode="done" data-t="rmDone"></button></div>
             <button class="btn pri" id="new-rem" data-ic="plus"><span data-t="newRem"></span></button></div>
+          <div class="vh selbar" id="rem-sel" hidden></div>
+          <div class="banner info nbtip" id="rem-tip" hidden></div>
           <div class="vb" id="rem-groups"></div>
         </section>
 
-        <!-- 笔记本（笔记里的待办在提醒页「待办」里） -->
+        <!-- 笔记本（笔记里的 - [ ] 只在笔记里勾，不列进待办，需求-1.x 第 47.1 节） -->
         <section class="pg" data-view="notes" hidden>
           <div class="vh"><h3 data-t="notes"></h3><span class="sub" id="nb-count"></span>
             <div class="seg" id="nb-look" role="group"><button data-nblook="full" data-t="nbFull"></button><button data-nblook="titles" data-t="nbTitles"></button></div><span class="sp"></span>
             <button class="btn pri" id="new-note" data-ic="plus"><span data-t="newNote"></span></button></div>
-          <div class="banner info nbtip" id="nb-tip" hidden></div>
+          <div class="vh selbar" id="nb-sel" hidden></div>
           <div class="nbk" id="nbk">
             <div class="nbk-l">
               <label class="field nbs" data-ic="search"><input id="nb-search" data-tp="nbSearch" data-tt="nbSearch"></label>
@@ -77,6 +81,16 @@
             </div>
             <article class="nbk-doc" id="nb-doc"></article>
           </div>
+        </section>
+
+        <!-- 2FA（需求-1.x 第 46 节，otp.ts 填） -->
+        <section class="pg" data-view="otp" hidden>
+          <div class="vh"><h3 data-t="otp"></h3><span class="sub" id="otp-sub"></span><span class="sp"></span>
+            <button class="btn ghost" id="otp-import" data-ic="download"><span data-t="otpImport"></span></button>
+            <button class="btn pri" id="otp-new" data-ic="plus"><span data-t="otpNew"></span></button></div>
+          <div class="banner" id="otp-banner" hidden></div>
+          <div class="vb"><div class="otps" id="otp-list"></div></div>
+          <form class="otp-add" id="otp-add" autocomplete="off" hidden></form>
         </section>
 
         <!-- 设置（settings.ts 填） -->

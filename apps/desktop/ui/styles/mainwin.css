@@ -382,6 +382,14 @@ button.tag { border: 0; cursor: pointer; }
 .repbox .inline-row { margin-top: 0; color: var(--ink-2); flex-wrap: wrap; }
 .repbox .inline-row .field { height: 28px; }
 .repbox .chipsel { height: 26px; padding: 0 8px; }
+/* 每月几号：1–31 号和「最后一天」的格子（需求-1.x 第 47.4 节） */
+.mgrid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.mdcell { height: 28px; border: 0; border-radius: var(--r-sm); background: var(--surf); color: var(--ink); font-size: calc(12.5px * var(--fs)); font-variant-numeric: tabular-nums; cursor: pointer; user-select: none; }
+.mdcell:hover { background: var(--hover); }
+.mdcell[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.mdcell.last { grid-column: span 4; }
+.mtip { font-size: calc(11.5px * var(--fs)); color: var(--ink-3); margin-top: 4px; }
+.msum { font-size: calc(12.5px * var(--fs)); color: var(--accent-ink); font-weight: 600; margin-top: 2px; }
 .swrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: calc(13px * var(--fs)); }
 .swrow small { display: block; color: var(--ink-3); font-size: calc(11.5px * var(--fs)); }
 /* 抽屉里的图片（需求-1.x 第 42.6 节） */
@@ -449,6 +457,107 @@ button.tag { border: 0; cursor: pointer; }
 @keyframes toastIn { from { opacity: 0; translate: 0 8px; } }
 
 /* 危险操作要点两次（main-state.ts 的 armed）：第一次按钮变红，3 秒内再点才算数 */
+/* ---------- 2FA 页（需求-1.x 第 46 节，otp.ts） ---------- */
+.pg[data-view="otp"] { position: relative; }
+#otp-banner { flex: none; align-items: center; margin: 0 24px 10px; padding: 6px 8px 6px 12px; }
+#otp-banner > span { flex: 1; }
+#otp-banner .lucide { width: 16px; height: 16px; margin-top: 0; }
+.otps { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(300px * var(--fs)), 1fr)); gap: 8px; }
+.oc { position: relative; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surf); cursor: pointer; user-select: none; }
+.oc:hover { border-color: var(--line-2); box-shadow: var(--sh-1); }
+.oc.drag { opacity: .4; }
+.oc.drop { outline: 2px dashed var(--accent); outline-offset: -2px; }
+.oc .m { flex: 1; min-width: 0; }
+.oc .nm { font-weight: 600; font-size: calc(14px * var(--fs)); display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.oc .nm .lucide { width: 13px; height: 13px; color: var(--accent); flex: none; }
+.oc .ac { font-size: calc(12px * var(--fs)); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.oc .code { font-weight: 700; font-size: calc(22px * var(--fs)); font-variant-numeric: tabular-nums; letter-spacing: .04em; white-space: nowrap; }
+.oc .code.soon { color: var(--warn); }
+.oc .hacts { position: absolute; right: 6px; top: 6px; display: none; gap: 2px; background: var(--surf); border-radius: var(--r-sm); box-shadow: var(--sh-2); padding: 2px; }
+.oc:hover .hacts, .oc:focus-within .hacts { display: flex; }
+.oc.edit { cursor: default; }
+.oc.edit .m { display: grid; gap: 6px; }
+.oc.edit .field { height: 30px; }
+.oc .eacts { display: flex; flex-direction: column; gap: 4px; }
+.otp-empty { display: grid; justify-items: center; gap: 4px; padding: 60px 20px; color: var(--ink-3); text-align: center; grid-column: 1 / -1; }
+.otp-empty .lucide { width: 34px; height: 34px; color: var(--ink-4); margin-bottom: 6px; }
+.otp-empty b { color: var(--ink); font-size: calc(15px * var(--fs)); }
+/* 添加：右边一个面板 */
+.otp-add { position: absolute; right: 0; top: 0; bottom: 0; width: calc(380px * var(--fs)); max-width: 100%; z-index: 6; background: var(--surf); border-left: 1px solid var(--line); box-shadow: var(--sh-3); display: flex; flex-direction: column; }
+.otp-add[hidden] { display: none; }
+.otp-add .dh { display: flex; align-items: center; padding: 14px 18px 6px; }
+.otp-add .dh h4 { margin: 0; font-size: calc(16px * var(--fs)); flex: 1; }
+.otp-add .db { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 18px 12px; display: grid; gap: 10px; align-content: start; }
+.otp-add .drop { border: 2px dashed var(--line-2); border-radius: var(--r-lg); padding: 20px 12px; text-align: center; color: var(--ink-3); font-size: calc(12.5px * var(--fs)); display: grid; justify-items: center; gap: 4px; outline: 0; }
+.otp-add .drop:focus { border-color: var(--accent); background: var(--accent-soft); color: var(--ink-2); }
+.otp-add .drop .lucide { width: 26px; height: 26px; }
+.otp-add .found { display: grid; gap: 4px; }
+.otp-add .fh { font-size: calc(12px * var(--fs)); color: var(--ink-3); }
+.otp-add .fr { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--r-md); background: var(--surf-2); font-size: calc(13.5px * var(--fs)); }
+.otp-add .fr .t { flex: 1; min-width: 0; }
+.otp-add .fr .t small { color: var(--ink-3); margin-left: 6px; }
+.otp-add .fr .code { font-weight: 700; font-variant-numeric: tabular-nums; }
+.otp-add .fr.gone { color: var(--ink-3); }
+.otp-add .sk { margin: 0; font-size: calc(12px * var(--fs)); color: var(--ink-3); }
+.otp-add .or { font-size: calc(12px * var(--fs)); color: var(--ink-3); margin-top: 4px; }
+.otp-add .fl { display: grid; gap: 4px; font-size: calc(12.5px * var(--fs)); color: var(--ink-2); }
+.otp-add .field.mono { font-family: var(--f-mono); }
+.otp-add details { font-size: calc(12.5px * var(--fs)); color: var(--ink-2); }
+.otp-add .row3 { display: flex; gap: 8px; margin-top: 6px; }
+.otp-add .note2 { margin: 0; display: flex; gap: 6px; font-size: calc(12px * var(--fs)); color: var(--ink-3); background: var(--surf-2); border-radius: var(--r-md); padding: 8px 10px; }
+.otp-add .note2 .lucide { width: 14px; height: 14px; flex: none; margin-top: 2px; }
+.otp-add .err { margin: 0; color: var(--danger); font-size: calc(12.5px * var(--fs)); }
+.otp-add .df { padding: 12px 18px; display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--line); }
+
 .btn.sure { background: var(--danger); border-color: transparent; color: #fff; }
 /* 只有图标的按钮换成字时放宽，不然字溢出去盖住旁边的按钮 */
 .btn.icon.sure { width: auto; padding: 0 10px; white-space: nowrap; }
+
+/* ---------- 改成待办（需求-1.x 第 47.2 节）：多选、顶上的工具栏、右键菜单、点一行先看详情 ---------- */
+.it.pick, .nbi.pick { background: color-mix(in srgb, var(--info) 13%, var(--surf)) !important; box-shadow: inset 3px 0 0 var(--info); }
+.pg.picking > .vh:not(.selbar) { display: none; }
+.vh.selbar { background: color-mix(in srgb, var(--info) 8%, transparent); }
+.vh.selbar b { font-size: calc(15px * var(--fs)); white-space: nowrap; }
+.vh.selbar .btn.danger { color: var(--danger); }
+#menu .mi .sq { width: 10px; height: 10px; border-radius: 3px; background: var(--c); flex: none; margin: 0 2.5px; }
+.db.view { gap: 6px; }
+.db.view .vt { display: flex; gap: 10px; align-items: flex-start; font-size: calc(18px * var(--fs)); font-weight: 700; line-height: 1.4; margin: 2px 0 6px; overflow-wrap: anywhere; }
+.db.view .vt .task { width: 20px; height: 20px; margin-top: 4px; flex: none; }
+.db.view .vm { display: flex; flex-direction: column; gap: 6px; font-size: calc(13px * var(--fs)); color: var(--ink-2); }
+.db.view .vm > div { display: flex; align-items: center; gap: 8px; }
+.db.view .vm .lucide { width: 15px; height: 15px; color: var(--ink-3); flex: none; }
+.db.view .vs { display: flex; align-items: center; gap: 6px; margin: 12px 0 2px; font-size: calc(12px * var(--fs)); color: var(--ink-3); }
+.db.view .vs .lucide { width: 14px; height: 14px; }
+.db.view .vnote { font-size: calc(13.5px * var(--fs)); line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.vsub { display: flex; align-items: center; gap: 9px; min-height: 32px; padding: 0 4px; border: 0; background: none; border-radius: var(--r-sm); font-size: calc(13.5px * var(--fs)); text-align: left; width: 100%; }
+.vsub:hover { background: var(--hover); }
+.vsub .bx { width: 16px; height: 16px; border-radius: 4px; border: 1.6px solid var(--line-2); display: grid; place-items: center; flex: none; color: transparent; }
+.vsub .bx .lucide { width: 11px; height: 11px; stroke-width: 3; }
+.vsub.on .bx { background: var(--accent); border-color: var(--accent); color: #fff; }
+.vsub.on span:last-child { color: var(--ink-3); text-decoration: line-through; }
+.vpics { display: flex; flex-wrap: wrap; gap: 8px; }
+.vpics img { width: 108px; height: 72px; object-fit: cover; border-radius: var(--r-sm); border: 1px solid var(--line); cursor: zoom-in; display: block; }
+.dh .sp { flex: 1; }
+.btn.go { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-2)); color: var(--accent-ink); }
+/* 随手记里粘的截图（需求-1.x 第 47.2 节） */
+.cappics { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0 40px; }
+.cappics img { width: 72px; height: 52px; object-fit: cover; border-radius: var(--r-sm); border: 1px solid var(--line); display: block; }
+.cappics .fhelp { flex-basis: 100%; }
+/* 「没定时间」组名能收起；刚记的那一行闪一下（需求-1.x 第 47.2 节） */
+.grp h5 .fold { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.grp h5 .fold .lucide { width: 13px; height: 13px; }
+.it.flash { animation: itflash 1.6s var(--ease) 1; }
+@keyframes itflash { 0%, 40% { background: color-mix(in srgb, var(--accent) 22%, transparent); } 100% { background: transparent; } }
+/* 2FA 查看密钥（需求-1.x 第 46.4 节） */
+#modal .dialog.wide:has(.okqr) { max-width: 480px; }
+.dialog h4 small { font-weight: 400; color: var(--ink-3); font-size: calc(12.5px * var(--fs)); }
+.okqr { display: grid; place-items: center; padding: 6px; background: #fff; border-radius: var(--r-md); border: 1px solid var(--line); justify-self: center; }
+.okqr svg { display: block; width: 176px; height: 176px; }
+.okqt { margin: 0; text-align: center; color: var(--ink-3); font-size: calc(12px * var(--fs)); }
+.okrow { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; }
+.okl { color: var(--ink-3); font-size: calc(12px * var(--fs)); white-space: nowrap; }
+.okv { font-family: var(--f-mono); font-size: calc(13px * var(--fs)); background: var(--surf-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 5px 8px; overflow-wrap: anywhere; user-select: all; }
+.okv.uri { font-size: calc(11.5px * var(--fs)); color: var(--ink-2); max-height: 64px; overflow: auto; }
+/* 只看笔记时左边那几个：置顶、转成待办、单独窗口（需求-1.x 第 47.2 节） */
+.ed-bar .vtools { display: flex; gap: 2px; }
+.ed-bar .vtools .btn.on { color: var(--accent); }

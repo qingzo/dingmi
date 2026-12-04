@@ -26,9 +26,10 @@ pub const APP: &str = "dingmi";
 /// 数据库里要带走的表；别的表（只属于这台电脑的同步状态这类）一律不带
 const KEEP_TABLES: [&str; 7] = ["reminders", "notes", "kv", "attachments", "inbox", "devices", "shared"];
 
-/// 要导出的附件：没彻底删除、不在回收站里，也不属于回收站里的笔记
+/// 要导出的附件：没彻底删除、不在回收站里，也不属于回收站里的笔记、待办
 const KEEP_ATT: &str = "purged=0 AND deleted_at IS NULL
-    AND (note_uid IS NULL OR note_uid NOT IN (SELECT uid FROM notes WHERE deleted_at IS NOT NULL))";
+    AND (note_uid IS NULL OR note_uid NOT IN (SELECT uid FROM notes WHERE deleted_at IS NOT NULL))
+    AND (reminder_uid IS NULL OR reminder_uid NOT IN (SELECT uid FROM reminders WHERE deleted_at IS NOT NULL))";
 
 /// `数据/manifest.json`：恢复时先看它
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -53,6 +54,8 @@ pub struct Exported {
     pub attachments: usize,
     /// 不在这台电脑上、也没能下载下来的附件（说明.txt 里也列了）
     pub missing: Vec<String>,
+    /// 带上了几个 2FA（勾了「带上 2FA 密钥」时，需求-1.x 第 46 节）
+    pub otps: usize,
 }
 
 /// 导出进度：stage 是 download 先下载缺的文件 / pack 打包
@@ -221,6 +224,7 @@ fn repeat_label(r: &Repeat, due: &str) -> String {
                 _ => format!("每 {n} 周的周{}", names.join("、")),
             }
         }
+        "monthly" if !r.monthdays.is_empty() => format!("每月 {}", crate::recur::monthdays_text(&r.monthdays)),
         "monthly" => {
             let day = if r.monthday > 0 { r.monthday } else { d.map(|d| d.day()).unwrap_or(1) };
             format!("每月 {day} 号")
@@ -281,6 +285,11 @@ fn when_text(r: &Reminder) -> String {
     }
 }
 
+/// 待办自己带的图片（需求-1.x 第 47.1 节）：`提醒.md` 在包的最外层，图片在 附件/images/ 下
+fn pic_lines(r: &Reminder) -> impl Iterator<Item = String> + '_ {
+    r.pics.iter().map(|f| format!("  ![]({ATT_DIR}/images/{f})"))
+}
+
 /// `提醒.md`：还没做的、待办、周期提醒、做完的 四段
 pub fn reminders_markdown(rs: &[Reminder], tags: &[TagDef], devices: &[Device]) -> String {
     let live = rs.iter().filter(|r| r.deleted_at.is_none());
@@ -299,6 +308,7 @@ pub fn reminders_markdown(rs: &[Reminder], tags: &[TagDef], devices: &[Device]) 
     for r in todo {
         out.push(format!("- [ ] {} {}{}", when_text(r), r.title, reminder_extras(r, tags, devices)));
         out.extend(r.detail.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("  {}", l.trim_end())));
+        out.extend(pic_lines(r));
     }
     // 待办：还没定时间的，照记下的先后
     later.sort_by(|a, b| a.created_at.cmp(&b.created_at));
@@ -308,6 +318,7 @@ pub fn reminders_markdown(rs: &[Reminder], tags: &[TagDef], devices: &[Device]) 
     for r in later {
         out.push(format!("- [ ] {}{}", r.title, reminder_extras(r, tags, devices)));
         out.extend(r.detail.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("  {}", l.trim_end())));
+        out.extend(pic_lines(r));
     }
     out.extend([String::new(), "## 周期提醒".into()]);
     if cycle.is_empty() {
@@ -317,6 +328,7 @@ pub fn reminders_markdown(rs: &[Reminder], tags: &[TagDef], devices: &[Device]) 
         let time = r.due_at.get(11..16).unwrap_or("");
         out.push(format!("- {} {time} {}{}", repeat_label(&r.repeat, &r.due_at), r.title, reminder_extras(r, tags, devices)));
         out.extend(r.detail.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("  {}", l.trim_end())));
+        out.extend(pic_lines(r));
     }
     out.extend([String::new(), "## 做完的".into()]);
     if done.is_empty() {
@@ -365,14 +377,15 @@ fn strip_json(text: &str, blank: &[&str], drop: &[&str], empty: serde_json::Valu
 }
 
 /// 导出包里的数据库去掉不导出的（需求-0.1 第 4.3 节）：回收站里的；AI Key、同步配对信息、发布私钥；
-/// 只属于这台电脑的（启动器的常用、别名、用过几次，桌面组件的位置）。最后整理一遍，删掉的内容不留在文件里
-pub fn scrub(c: &Connection) -> rusqlite::Result<()> {
+/// 只属于这台电脑的（启动器的常用、别名、用过几次，桌面组件的位置）。最后整理一遍，删掉的内容不留在文件里。
+/// 2FA 的密钥只在勾了「带上 2FA 密钥」（`keep_otp`）时留着（需求-1.x 第 46 节）
+pub fn scrub(c: &Connection, keep_otp: bool) -> rusqlite::Result<()> {
     let tables: Vec<String> = {
         let mut st = c.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")?;
         let rows = st.query_map([], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for t in tables.iter().filter(|t| !KEEP_TABLES.contains(&t.as_str())) {
+    for t in tables.iter().filter(|t| !KEEP_TABLES.contains(&t.as_str()) && !(keep_otp && t.as_str() == "otps")) {
         c.execute_batch(&format!("DROP TABLE \"{}\"", t.replace('"', "\"\"")))?;
     }
     // kv 里除了设置都是这台电脑自己的：设备 ID、同步配对信息（sync、sync_seq）、启动器用过几次、桌面组件位置……
@@ -385,6 +398,9 @@ pub fn scrub(c: &Connection) -> rusqlite::Result<()> {
          DELETE FROM inbox WHERE status={};",
         db::INBOX_DELETED
     ))?;
+    if keep_otp {
+        c.execute_batch("DELETE FROM otps WHERE deleted_at IS NOT NULL OR purged=1; UPDATE otps SET used_at=NULL;")?;
+    }
     if let Some(s) = local.and_then(|t| strip_json(&t, &["ai_key"], &["launcher"], "".into())) {
         db::kv_set(c, "settings", &s)?;
     }
@@ -410,20 +426,23 @@ pub fn pack(
     out: &Path,
     version: &str,
     now: NaiveDateTime,
+    with_otp: bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Exported, String> {
     let bad = |e: rusqlite::Error| format!("读数据库没成功：{e}");
-    let (reminders, notes, atts, devices, s) = {
+    let (reminders, notes, atts, devices, s, otps) = {
         let c = Connection::open(copy).map_err(bad)?;
         c.execute_batch("PRAGMA journal_mode=DELETE").map_err(bad)?;
-        scrub(&c).map_err(bad)?;
+        scrub(&c, with_otp).map_err(bad)?;
         let s = settings::load(&c).unwrap_or_default();
+        let otps = if with_otp { crate::otp::list(&c).map_err(bad)?.into_iter().map(|x| x.o).collect() } else { vec![] };
         (
             db::list_reminders(&c).map_err(bad)?,
             db::list_notes(&c).map_err(bad)?,
             db::list_attachments(&c).map_err(bad)?,
             db::list_devices(&c, "").map_err(bad)?,
             s,
+            otps,
         )
     };
     let db_bytes = std::fs::read(copy).map_err(|e| format!("读数据库没成功：{e}"))?;
@@ -432,14 +451,14 @@ pub fn pack(
     std::fs::create_dir_all(dir).map_err(|e| format!("建不了文件夹 {}：{e}", dir.display()))?;
     let part = dir.join(format!("{name}.part"));
     let file = std::fs::File::create(&part).map_err(|e| format!("写不进 {}：{e}。换个位置试试", dir.display()))?;
-    let r = write_zip(file, data_dir, version, now, &reminders, &notes, &atts, &devices, &s, &db_bytes, progress);
+    let r = write_zip(file, data_dir, version, now, &reminders, &notes, &atts, &devices, &s, &otps, &db_bytes, progress);
     match r {
         Ok((n_atts, missing)) => {
             std::fs::rename(&part, out).map_err(|e| {
                 let _ = std::fs::remove_file(&part);
                 format!("存不成 {}：{e}。可能是同名的文件正开着，关掉再试", out.display())
             })?;
-            Ok(Exported { path: out.display().to_string(), reminders: reminders.len(), notes: notes.len(), attachments: n_atts, missing })
+            Ok(Exported { path: out.display().to_string(), reminders: reminders.len(), notes: notes.len(), attachments: n_atts, missing, otps: otps.len() })
         }
         Err(e) => {
             let _ = std::fs::remove_file(&part);
@@ -459,6 +478,7 @@ fn write_zip(
     atts: &[db::AttachmentInfo],
     devices: &[Device],
     s: &settings::Settings,
+    otps: &[crate::otp::NewOtp],
     db_bytes: &[u8],
     progress: &mut dyn FnMut(Progress),
 ) -> Result<(usize, Vec<String>), String> {
@@ -524,6 +544,9 @@ fn write_zip(
     }
 
     put(&mut z, "提醒.md", reminders_markdown(reminders, &s.tags, devices).as_bytes(), text)?;
+    if !otps.is_empty() {
+        put(&mut z, OTP_PATH, otp_text(otps).as_bytes(), text)?;
+    }
     put(&mut z, DB_PATH, db_bytes, text)?;
     let m = Manifest {
         app: APP.into(),
@@ -549,6 +572,24 @@ fn describe_missing(a: &db::AttachmentInfo, notes: &[Note]) -> String {
         Some(n) => format!("{what}（笔记「{}」）", note_file_stem(n)),
         None => what,
     }
+}
+
+/// 勾了「带上 2FA 密钥」时包里多的那个文件
+pub const OTP_PATH: &str = "2FA（明文密钥）.txt";
+
+/// 2FA 的明文密钥：每个一行 otpauth:// 链接，别的验证器 App 也认。记事本打开，用 Windows 的换行
+pub fn otp_text(otps: &[crate::otp::NewOtp]) -> String {
+    let mut lines = vec![
+        "叮咪的 2FA：每行一个 otpauth:// 链接（名字、账号和密钥），别的验证器 App 也能导入。".to_string(),
+        "这是明文密钥：谁拿到这个文件，都能生成你的验证码。只放在自己的电脑或加密的地方，用完删掉。".into(),
+        String::new(),
+    ];
+    for o in otps {
+        lines.push(format!("{}{}", o.name, if o.acct.is_empty() { String::new() } else { format!("（{}）", o.acct) }));
+        lines.push(crate::otp::uri_of(o));
+        lines.push(String::new());
+    }
+    lines.join("\r\n")
 }
 
 /// `说明.txt`：导出时间、版本、各有多少条、缺了的文件、怎么用这个包。记事本打开，用 Windows 的换行
@@ -603,7 +644,7 @@ pub(crate) mod tests {
         let copy = data_dir.join("copy.db");
         copy_db(c, &copy).unwrap();
         let mut steps = 0;
-        let r = pack(&copy, data_dir, out, "0.1.0", at("2026-11-05 14:30"), &mut |p| {
+        let r = pack(&copy, data_dir, out, "0.1.0", at("2026-11-05 14:30"), false, &mut |p| {
             assert_eq!(p.stage, "pack");
             steps = p.done;
         })
@@ -726,6 +767,10 @@ pub(crate) mod tests {
         assert_eq!(repeat_label(&Repeat { kind: "weekly".into(), days: vec![5], every: 2, ..Default::default() }, ""), "每两周的周五");
         assert_eq!(repeat_label(&Repeat { kind: "yearly".into(), month: 3, monthday: 5, ..Default::default() }, ""), "每年 3 月 5 号");
         assert_eq!(repeat_label(&Repeat { kind: "month_last".into(), ..Default::default() }, ""), "每月最后一天");
+        let md = |v: Vec<u32>| repeat_label(&Repeat { kind: "monthly".into(), monthday: v[0].min(31), monthdays: v, ..Default::default() }, "");
+        assert_eq!(md(vec![1, 5, 7]), "每月 1、5、7 号");
+        assert_eq!(md(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15]), "每月 1–10 号、15 号");
+        assert_eq!(md(vec![15, 32]), "每月 15 号、最后一天");
         assert_eq!(repeat_label(&Repeat { kind: "month_nth".into(), nth: -1, days: vec![5], ..Default::default() }, ""), "每月最后一个周五");
         assert_eq!(repeat_label(&Repeat { kind: "month_nth".into(), ..Default::default() }, "2026-11-05 09:00"), "每月第一个周四");
         assert_eq!(repeat_label(&Repeat { kind: "lunar_yearly".into(), month: 8, monthday: 15, ..Default::default() }, ""), "每年农历八月十五");
@@ -736,6 +781,36 @@ pub(crate) mod tests {
     fn default_location() {
         let p = default_path(Path::new(r"C:\Users\me\Documents"), at("2026-11-05 14:30"));
         assert_eq!(p, Path::new(r"C:\Users\me\Documents").join("叮咪导出").join("叮咪导出_2026-11-05_1430.zip"));
+    }
+
+    /// 2FA 只在勾了「带上 2FA 密钥」时进包，恢复时合回来；没带的包（和旧版的包）照样能恢复（需求-1.x 第 46 节）
+    #[test]
+    fn otp_only_when_asked() {
+        let dir = temp("otp");
+        let c = db::open(&dir).unwrap();
+        let gh = crate::otp::NewOtp { name: "GitHub".into(), acct: "qingzo".into(), secret: "JBSWY3DPEHPK3PXP".into(), digits: 6, period: 30, algo: "SHA1".into() };
+        let gone = crate::otp::add(&c, &crate::otp::NewOtp { name: "删掉的".into(), secret: "GEZDGNBVGY3TQOJQ".into(), ..gh.clone() }).unwrap().unwrap();
+        crate::otp::add(&c, &gh).unwrap();
+        crate::otp::trash(&c, gone).unwrap();
+        let has_key = |b: &[u8]| b.windows(16).any(|w| w == b"JBSWY3DPEHPK3PXP");
+        let plain = dir.join("a.zip");
+        assert_eq!(export_to(&c, &dir, &plain).otps, 0);
+        assert!(!names(&plain).iter().any(|n| n == OTP_PATH) && !has_key(&read(&plain, DB_PATH)));
+
+        let copy = dir.join("copy.db");
+        copy_db(&c, &copy).unwrap();
+        let with = dir.join("b.zip");
+        assert_eq!(pack(&copy, &dir, &with, "0.1.0", at("2026-11-05 14:30"), true, &mut |_| {}).unwrap().otps, 1);
+        let txt = String::from_utf8(read(&with, OTP_PATH)).unwrap();
+        assert!(txt.contains("GitHub（qingzo）\r\notpauth://totp/GitHub:qingzo?secret=JBSWY3DPEHPK3PXP") && !txt.contains("删掉的"), "{txt}");
+        assert!(has_key(&read(&with, DB_PATH)));
+
+        let dir2 = temp("otp-b");
+        let b = db::open(&dir2).unwrap();
+        crate::restore::restore(&b, &dir2, &plain, false).unwrap();
+        assert!(crate::otp::list(&b).unwrap().is_empty());
+        crate::restore::restore(&b, &dir2, &with, false).unwrap();
+        assert_eq!(crate::otp::list(&b).unwrap()[0].o, gh);
     }
 
     #[test]
@@ -819,6 +894,8 @@ pub(crate) mod tests {
         assert!(shared["ai_key"].is_null() && shared["snooze_min"] == 10);
         let n: i64 = p.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='folder_sync'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+        // 恢复时也是先补上新加的表（没勾「带上 2FA 密钥」的包里没有 otps 表）
+        db::add_new_columns(&p).unwrap();
         assert_eq!(db::list_trash(&p).unwrap().notes.len(), 0);
         // 本机的库没被动过
         assert_eq!(settings::load(&c).unwrap().ai_key, "sk-secret-a");

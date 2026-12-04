@@ -6,7 +6,9 @@
     "flash"
   ],
   "permissions": [
+    "allow-add-otps",
     "allow-ai-parse",
+    "allow-copy-otp",
     "allow-delete-note",
     "allow-delete-reminder",
     "allow-everything-open-theirs",
@@ -22,12 +24,18 @@
     "allow-launcher-stats",
     "allow-list-devices",
     "allow-list-notes",
+    "allow-list-otps",
     "allow-list-reminders",
     "allow-open-main-nav",
+    "allow-open-note-window",
     "allow-open-url",
+    "allow-otp-recognize",
+    "allow-otp-scan",
+    "allow-reminder-add-pic",
     "allow-save-attachment",
     "allow-save-note",
     "allow-save-reminder",
+    "allow-take-flash-otp",
     "allow-take-flash-text",
     "allow-trash-action"
   ]

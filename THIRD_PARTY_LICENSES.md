@@ -19,7 +19,7 @@
 
 团子猫和程序图标是叮咪自己画的，不是第三方素材；它们的使用规则见 [TRADEMARK.md](TRADEMARK.md)。
 
-## Rust 依赖（382 个）
+## Rust 依赖（387 个）
 
 电脑端按 Windows 算，服务器按 Linux 和 Windows 算。「用在」：电脑端 = dingmi，服务器 = dingmi-server，同步库 = dingmi-sync。
 
@@ -125,6 +125,9 @@
 | [futures-sink](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | 电脑端、服务器 |
 | [futures-task](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | 电脑端、服务器 |
 | [futures-util](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 | 电脑端、服务器 |
+| [g2gen](https://github.com/WanzenBug/g2p) | 1.2.2 | MIT/Apache-2.0 | 电脑端 |
+| [g2p](https://github.com/WanzenBug/g2p) | 1.2.2 | MIT/Apache-2.0 | 电脑端 |
+| [g2poly](https://github.com/WanzenBug/g2p) | 1.2.2 | MIT/Apache-2.0 | 电脑端 |
 | [generic-array](https://github.com/fizyk20/generic-array.git) | 0.14.7 | MIT | 电脑端、服务器、同步库 |
 | [getrandom](https://github.com/rust-random/getrandom) | 0.2.17 | MIT OR Apache-2.0 | 电脑端、服务器、同步库 |
 | [getrandom](https://github.com/rust-random/getrandom) | 0.3.4 | MIT OR Apache-2.0 | 电脑端 |
@@ -184,6 +187,7 @@
 | [litemap](https://github.com/unicode-org/icu4x) | 0.8.3 | Unicode-3.0 | 电脑端 |
 | [lock_api](https://github.com/Amanieu/parking_lot) | 0.4.14 | MIT OR Apache-2.0 | 电脑端 |
 | [log](https://github.com/rust-lang/log) | 0.4.34 | MIT OR Apache-2.0 | 电脑端 |
+| [lru](https://github.com/jeromefroe/lru-rs.git) | 0.18.5 | MIT | 电脑端 |
 | [lru-slab](https://github.com/Ralith/lru-slab) | 0.1.3 | MIT OR Apache-2.0 OR Zlib | 电脑端 |
 | [markup5ever](https://github.com/servo/html5ever) | 0.39.0 | MIT OR Apache-2.0 | 电脑端 |
 | [memchr](https://github.com/BurntSushi/memchr) | 2.8.3 | Unlicense OR MIT | 电脑端、服务器、同步库 |
@@ -249,6 +253,7 @@
 | [reqwest](https://github.com/seanmonstar/reqwest) | 0.12.28 | MIT OR Apache-2.0 | 电脑端 |
 | [rfd](https://github.com/PolyMeilex/rfd) | 0.17.2 | MIT | 电脑端 |
 | [ring](https://github.com/briansmith/ring) | 0.17.14 | Apache-2.0 AND ISC | 电脑端、服务器 |
+| [rqrr](https://github.com/WanzenBug/rqrr) | 0.11.0 | (MIT OR Apache-2.0) AND ISC | 电脑端 |
 | [rusqlite](https://github.com/rusqlite/rusqlite) | 0.32.1 | MIT | 电脑端、服务器 |
 | [rustc_version](https://github.com/djc/rustc-version-rs) | 0.4.1 | MIT OR Apache-2.0 | 电脑端、服务器、同步库 |
 | [rustc-hash](https://github.com/rust-lang/rustc-hash) | 2.1.3 | Apache-2.0 OR MIT | 电脑端 |

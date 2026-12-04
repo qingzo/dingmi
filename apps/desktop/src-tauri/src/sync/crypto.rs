@@ -65,6 +65,12 @@ pub fn derive(password: &str, salt: &str) -> Result<[u8; 32], String> {
     derive_raw(password, &B64.decode(s).map_err(|_| "服务器上的 salt 格式不对")?)
 }
 
+/// 用一个密码锁别的东西（2FA 备份文件，otp.rs）：新的 salt（和同步密码一样的格式）和算出来的钥匙
+pub fn password_key(password: &str) -> Result<(String, DataKey), String> {
+    let s: [u8; 16] = random();
+    Ok((format!("{KDF}${}", B64.encode(s)), derive_raw(password, &s)?))
+}
+
 /// 锁 1：密码钥匙和空间密钥合起来
 fn lock_key(password_key: &[u8; 32], space_key: Option<&SpaceKey>) -> [u8; 32] {
     let mut ikm = password_key.to_vec();

@@ -3,7 +3,7 @@
 import "../styles/settings.css";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
-import { api, errText, type DataDirCheck, type DiagPart, type EverythingStatus, type WebKey, type Checklist, type Exported, type ExportProgress, type LaunchConfig, type LaunchItem, type LookStyle, type Restored, type RestorePeek, type Settings, type SyncStatus, type TagDef, type TermsDoc, type TermsView, type UpdateStatus } from "../lib/api";
+import { api, errText, type DataDirCheck, type DiagPart, type DirScan, type EverythingStatus, type WebKey, type Checklist, type Exported, type ExportProgress, type LaunchConfig, type OtpAdded, type LaunchItem, type LookStyle, type Restored, type RestorePeek, type Settings, type SyncStatus, type TagDef, type TermsDoc, type TermsView, type UpdateStatus } from "../lib/api";
 import { mascotDefault, mascotOn, previewLook } from "../lib/look";
 import { iconHtml, visible } from "../lib/launch";
 import { checkKey } from "../lib/webkey";
@@ -11,7 +11,7 @@ import { CUSTOM, ring, SOUNDS } from "../lib/sound";
 import { findRows, markName, rowsOf, type Found } from "../lib/setfind";
 import { icon, type IconName } from "@shared/icons";
 import { appIcon, cat } from "@shared/mascot";
-import { $, $$, esc, hotkeyFromEvent, hotkeyText, MAX_NOTE_CATS, noteCatDef, noteCatDepth, noteCatList, noteCatPath, setNoteCats, setTags, tagColor, tagList, TAG_COLORS, toast } from "@shared/util";
+import { $, $$, esc, hotkeyFromEvent, hotkeyText, MAX_NOTE_CATS, noteCatDef, noteCatDepth, noteCatList, setNoteCats, setTags, tagColor, tagList, TAG_COLORS, toast } from "@shared/util";
 import { armed, hideModal, hooks, S } from "./main-state";
 import { busy, dialog, h5, head, hkMsg, lockDialog, note, row, rows, saveSettings, select, tog } from "./settings-ui";
 import { backupTime, renderSync, settingsSyncChanged, syncBad, syncClick, syncInput, syncPageHtml } from "./settings-sync";
@@ -200,13 +200,11 @@ const PAGE: Record<PageId, (s: Settings) => string | Promise<string>> = {
   about: aboutHtml,
 };
 
-// ---------- 笔记：分类、提醒的图片放哪（需求-1.x 第 45 节） ----------
+// ---------- 笔记：分类（「提醒的图片放哪」1.0.15 去掉了：图片挂在待办上，需求-1.x 第 47.1 节） ----------
 
-function notesHtml(s: Settings) {
+function notesHtml(_s: Settings) {
   const N = ROWS.notes;
-  const opts: [string, string][] = [...noteCatList().map((t) => [t.id, noteCatPath(t.id)] as [string, string]), ["", T.picNone]];
   return `${head(pageName("notes"), T.hint.notes as string)}${h5(N.note_cats.name, { id: "note_cats" })}<div class="srows" id="ncat-rows"></div><p class="fhelp err" id="ncat-msg"></p>
-    ${h5(T.picH)}${rows(row("pic_cat", N.pic_cat, select("pic_cat", N.pic_cat.name, opts)), s.pic_cat ? row("pic_cat_all", N.pic_cat_all, tog("pic_cat_all", N.pic_cat_all.name)) : "")}
     <div data-row="obsidian">${note("soft", "info", "", esc(T.obsidian))}</div>`;
 }
 
@@ -217,6 +215,7 @@ const HK: [keyof Settings, keyof typeof ROWS.general][] = [
   ["hk_qnote", "hk_qnote"],
   ["hk_focus", "hk_focus"],
   ["hk_main", "hk_main"],
+  ["hk_otp", "hk_otp"],
 ];
 const hkName = (k: keyof Settings) => ROWS.general[k as keyof typeof ROWS.general]?.name ?? "";
 
@@ -268,6 +267,7 @@ async function generalHtml(s: Settings) {
       row("flash_selection", G.flash_selection, tog("flash_selection", G.flash_selection.name), { local: true }),
     )}
     ${h5(T.hkSec)}<div class="srows" id="hk-rows">${hkRows()}</div><p class="fhelp${notice ? " err" : ""}" id="hk-msg">${notice ? esc(notice) : ""}</p>
+    ${rows(row("otp_paste", G.otp_paste, tog("otp_paste", G.otp_paste.name), { local: true }))}
     ${h5(T.lookSec)}<div id="look-box">${lookHtml(s)}</div>
     ${h5(T.winSec)}${rows(
       row("main_win", G.main_win, `<button class="btn sm" id="main-reset">${T.mainReset}</button>`, { local: true }),
@@ -486,7 +486,7 @@ function renderCatRows(k: CatKindKey) {
         const name =
           catEdit === key
             ? `<input class="field" data-tname value="${esc(t.name)}" maxlength="8" aria-label="${T.catName}">`
-            : `<span class="nm">${esc(t.name)} <small>${T.catCount(kind.used(t.id))}</small>${k === "ncat" && t.id === S.settings?.pic_cat ? `<small class="picmark">${T.picHere}</small>` : ""}</span>`;
+            : `<span class="nm">${esc(t.name)} <small>${T.catCount(kind.used(t.id))}</small></span>`;
         return `<div class="catrow" data-tid="${esc(t.id)}" data-kind="${k}" style="${tagColor(t.color)};--d:${k === "ncat" ? noteCatDepth(t.id) : 0}">
           <span class="sw"></span>${name}
           ${k === "tag" && S.settings?.sound ? catSound(t) : ""}${ib(`data-tcolor aria-expanded="${picking}"`, "palette", T.catColor)}${ib("data-tren", "pencil", T.catRename)}${ib("data-tdel", "trash-2", T.catDel, " danger")}
@@ -628,7 +628,7 @@ let quickOpen: "" | "custom" | "aliases" = "";
 
 async function quickHtml(s: Settings) {
   const Q = ROWS.quick;
-  const [items, ev] = await Promise.all([api.launcherList().catch((): LaunchItem[] => []), api.everythingStatus().catch(() => null)]);
+  const [items, ev, scans] = await Promise.all([api.launcherList().catch((): LaunchItem[] => []), api.everythingStatus().catch(() => null), api.launcherDirs().catch((): DirScan[] => [])]);
   const c = s.launcher;
   const byId = new Map(items.map((i) => [i.id, i]));
   const del = (attr: string, i: number, label = T.remove, danger = true) => `<button class="btn sm ghost${danger ? " danger" : ""}" ${attr}="${i}">${label}</button>`;
@@ -665,9 +665,92 @@ async function quickHtml(s: Settings) {
       row("custom", Q.custom, manage("custom"), { local: true, sub: esc(T.customSub(c.custom.length)) }) + custom,
       row("aliases", Q.aliases, manage("aliases"), { local: true, sub: esc(T.aliasSub(c.aliases.length, c.hidden.length)) }) + aliases,
     )}
+    ${rows(dirsHtml(c.dirs ?? [], scans))}
     ${rows(row("calc", Q.calc, tog("calc", Q.calc.name)), ev ? fileRow(ev) : "")}
     ${h5(Q.web_keys.name, { id: "web_keys" })}<p class="hint">${esc(T.wkHint)}</p>
     <div class="srows" id="wk-rows">${webKeysHtml(s.web_keys)}</div><p class="fhelp err" id="wk-msg"></p>`;
+}
+
+// ---------- 扫描的文件夹（需求-1.x 第 47.3 节）：放绿色软件的文件夹，里面的程序往下找 3 层 ----------
+
+/** 「看看找到了什么」点开的那几个文件夹 */
+const dirOpen = new Set<string>();
+
+function dirsHtml(dirs: string[], scans: DirScan[]): string {
+  const Q = ROWS.quick;
+  const of = (d: string) => scans.find((x) => x.dir === d);
+  const apps = dirs.reduce((n, d) => n + (of(d)?.got.length ?? 0), 0);
+  const list = dirs
+    .map((d, i) => {
+      const sc = of(d);
+      const open = dirOpen.has(d);
+      const sub = !sc ? "" : !sc.found ? esc(T.dirGone) : `${esc(T.dirGot(sc.got.length))}${sc.got.length || sc.skipped.length ? ` · <button type="button" class="dirlook" data-ldlook="${i}" aria-expanded="${open}">${open ? T.dirFold : T.dirLook}</button>` : ""}`;
+      const found =
+        open && sc?.found
+          ? `<div class="srow sub dirfound">${sc.got.map((g) => `<span>${esc(g)}</span>`).join("")}${sc.skipped.map((g) => `<span class="no" title="${T.dirSkipTip}">${esc(g)}</span>`).join("")}${sc.got.length || sc.skipped.length ? "" : `<small>${T.dirNone}</small>`}</div>`
+          : "";
+      return `<div class="srow sub lrow">${icon("folder")}<div><span class="path">${esc(d)}</span>${sub ? `<small>${sub}</small>` : ""}</div>
+        <button class="btn sm ghost icon" data-ldscan="${i}" title="${T.dirRescan}" aria-label="${T.dirRescan}">${icon("refresh-cw")}</button><button class="btn sm ghost icon danger" data-lddel="${i}" title="${T.dirRemove}" aria-label="${T.dirRemove}">${icon("trash-2")}</button></div>${found}`;
+    })
+    .join("");
+  return (
+    row("dirs", Q.dirs, "", { local: true, sub: esc(T.dirsSub(dirs.length, apps)) }) +
+    list +
+    `<div class="srow sub"><div></div><button class="btn sm" data-ldadd>${icon("folder-plus")}${T.dirAdd}</button></div>`
+  );
+}
+
+/** 扫描的文件夹那几行的按钮，处理了返回 true */
+async function dirClick(el: HTMLElement, c: LaunchConfig): Promise<boolean> {
+  const dirs = c.dirs ?? [];
+  const at = (attr: string) => el.closest<HTMLElement>(`[${attr}]`)?.getAttribute(attr) ?? null;
+  const look = at("data-ldlook");
+  if (look !== null) {
+    const d = dirs[Number(look)];
+    if (dirOpen.has(d)) dirOpen.delete(d);
+    else dirOpen.add(d);
+    await renderSettings();
+    return true;
+  }
+  const count = (list: DirScan[], d: string) => list.find((x) => x.dir === d)?.got.length ?? 0;
+  if (el.closest("[data-ldadd]")) {
+    const p = await api.pickPath(true);
+    if (!p) return true;
+    if (dirs.some((d) => d.toLowerCase() === p.toLowerCase())) {
+      toast(T.dirDup);
+      return true;
+    }
+    try {
+      await api.launcherSave({ ...c, dirs: [...dirs, p] });
+      S.settings!.launcher = { ...c, dirs: [...dirs, p] };
+      const scans = await api.launcherScanDirs();
+      dirOpen.add(p);
+      await renderSettings();
+      toast(T.dirAdded(count(scans, p)));
+    } catch (e) {
+      toast(T.saveFail(errText(e)));
+    }
+    return true;
+  }
+  const scan = at("data-ldscan");
+  if (scan !== null) {
+    const b = el.closest<HTMLButtonElement>("button");
+    if (b) b.disabled = true;
+    const scans = await api.launcherScanDirs().catch((): DirScan[] => []);
+    await renderSettings();
+    toast(T.dirRescanned(count(scans, dirs[Number(scan)])));
+    return true;
+  }
+  const del = at("data-lddel");
+  if (del !== null) {
+    const gone = dirs[Number(del)];
+    dirOpen.delete(gone);
+    // 放在「常用」里的、起了别名的那个文件夹里的程序，跟着去掉（这个文件夹不扫了，就找不到了）
+    const mine = (id: string) => id.toLowerCase().startsWith(`dir:${gone.replace(/[\\/]+$/, "").toLowerCase()}\\`);
+    await saveLauncher({ ...c, dirs: dirs.filter((_, i) => i !== Number(del)), pins: c.pins.filter((p) => !mine(p)) }, T.dirRemoved(gone));
+    return true;
+  }
+  return false;
 }
 
 // ---------- 搜文件、一键开启全盘搜索（需求-1.x 第 21、42.7 节） ----------
@@ -870,6 +953,7 @@ function addCustom(target: string, name: string) {
 async function quickClick(el: HTMLElement): Promise<boolean> {
   const c = S.settings?.launcher;
   if (!c || !el.closest('[data-page="quick"]')) return false;
+  if (await dirClick(el, c)) return true;
   const pick = (attr: string) => el.closest<HTMLElement>(`[${attr}]`)?.getAttribute(attr) ?? null;
   const open = pick("data-qopen");
   if (open) {
@@ -995,13 +1079,15 @@ async function testAi(b: HTMLButtonElement) {
 async function dataHtml() {
   const D = ROWS.data;
   const [info, local] = await Promise.all([api.dataDirInfo().catch(() => null), api.localBackups().catch(() => null)]);
-  const trashN = S.trash.reminders.length + S.trash.notes.length;
+  const trashN = S.trash.reminders.length + S.trash.notes.length + S.trash.otps.length;
   return `${head(pageName("data"), T.hint.data as string)}
     ${info?.notice ? note(/没搬成/.test(info.notice) ? "err" : "ok", /没搬成/.test(info.notice) ? "circle-alert" : "circle-check", "", esc(info.notice)) : ""}
     ${rows(
       row("trash", D.trash, `<button class="btn sm" id="s-trash">${T.open}</button>`, { sub: esc(T.trashSub(trashN)) }),
       row("export", D.export, `<button class="btn sm" id="s-export">${T.exportBtn}</button>`),
       row("restore", D.restore, `<button class="btn sm" id="s-restore">${T.restoreBtn}</button>`),
+      row("otp_backup", D.otp_backup, `<button class="btn sm" id="s-otpbk">${TD.obBtn}</button>`),
+      row("otp_restore", D.otp_restore, `<button class="btn sm" id="s-otprs">${TD.orBtn}</button>`),
       row("autobackup", D.autobackup, local ? `<button class="btn sm ghost" id="s-bkdir" data-dir="${esc(local.dir)}">${icon("folder-open")}${T.openDir}</button>` : "", {
         sub: esc(local?.last ? T.autoSub(backupTime(local.last)) : T.autoNone),
       }),
@@ -1046,12 +1132,20 @@ async function pickDataDir(check: Promise<DataDirCheck | null>, back = false) {
 /** 导出全部：先说清楚里面是明文、存到哪；导出时显示进度，导完可以打开所在文件夹 */
 async function showExport() {
   let path = await api.exportDefault().catch(() => "");
+  // 有 2FA 时多一个勾「带上 2FA 密钥」，默认不勾（需求-1.x 第 46 节）
+  const nOtp = (await api.listOtps().catch(() => null))?.items.length ?? 0;
   dialog(`<h4>${TD.exTitle}</h4><p>${TD.exWhy}</p>${note("warn", "triangle-alert", "", esc(TD.exWarn))}
     <div class="fl"><span>${TD.exTo}</span><div class="ex-path"><span class="path" id="ex-path">${esc(path)}</span><button type="button" class="btn sm ghost" id="ex-pick">${TD.exPick}</button></div></div>
+    ${nOtp ? `<label class="ck" id="ex-otp-row"><input type="checkbox" id="ex-otp"><span>${esc(TD.exOtp(nOtp))}<small id="ex-otp-sub">${esc(TD.exOtpSub)}</small></span></label>` : ""}
     <div class="fl" id="ex-prog" hidden><i class="prog"><i id="ex-bar" style="width:0"></i></i><small class="fhelp" id="ex-step"></small></div>
     <p class="fhelp err" id="ex-err"></p>
     <div class="acts"><button type="button" class="btn" id="ex-cancel">${T.cancel}</button><button type="button" class="btn pri" id="ex-go">${TD.exGo}</button></div>`);
   const btns = () => $$<HTMLButtonElement>("#ex-pick, #ex-cancel, #ex-go");
+  const withOtp = () => !!document.querySelector<HTMLInputElement>("#ex-otp")?.checked;
+  document.querySelector("#ex-otp")?.addEventListener("change", () => {
+    $("#ex-otp-row").classList.toggle("warn", withOtp());
+    $("#ex-otp-sub").textContent = withOtp() ? TD.exOtpWarn : TD.exOtpSub;
+  });
   $("#ex-cancel").onclick = hideModal;
   $("#ex-pick").onclick = async () => {
     const p = await api.exportPick(path).catch(() => null);
@@ -1071,7 +1165,7 @@ async function showExport() {
       step.textContent = p.stage === "download" ? TD.exDl(p.done + 1, p.total) : TD.exPack(p.done, p.total);
     });
     try {
-      showExported(await api.exportAll(path));
+      showExported(await api.exportAll(path, withOtp()));
     } catch (e) {
       lockDialog(false);
       $("#ex-prog").hidden = true;
@@ -1086,10 +1180,61 @@ async function showExport() {
 function showExported(r: Exported) {
   const n = r.missing.length;
   const some = r.missing.slice(0, 3).join("、") + (n > 3 ? " 等" : "");
-  dialog(`<h4>${TD.exDone}</h4><p>${TD.exCount(r.reminders, r.notes, r.attachments)}</p><p class="path">${esc(r.path)}</p>
+  dialog(`<h4>${TD.exDone}</h4><p>${TD.exCount(r.reminders, r.notes, r.attachments)}${r.otps ? TD.exCountOtp(r.otps) : ""}</p><p class="path">${esc(r.path)}</p>
     ${n ? note("warn", "triangle-alert", "", esc(TD.exMissing(n, some))) : ""}
     <div class="acts"><button type="button" class="btn" id="ex-open">${icon("folder-open")}${TD.exOpen}</button><button type="button" class="btn pri" data-close>${T.done}</button></div>`);
   $("#ex-open").onclick = () => api.revealPath(r.path).catch((e) => toast(errText(e)));
+}
+
+/** 2FA 备份（需求-1.x 第 46 节）：设个密码，存成一个文件 */
+function showOtpBackup() {
+  dialog(`<h4>${TD.obTitle}</h4><p>${TD.obWhy}</p>
+    <input class="field" type="password" id="ob-pw" placeholder="${TD.obPh}" autocomplete="new-password">
+    <input class="field" type="password" id="ob-pw2" placeholder="${TD.obPh2}" autocomplete="new-password">
+    <p class="fhelp err" id="ob-err"></p>
+    <div class="acts"><button type="button" class="btn" data-close>${T.cancel}</button><button type="button" class="btn pri" id="ob-go">${TD.obGo}</button></div>`);
+  $<HTMLInputElement>("#ob-pw").focus();
+  const go = $<HTMLButtonElement>("#ob-go");
+  $$<HTMLInputElement>("#ob-pw, #ob-pw2").forEach((i) => i.addEventListener("keydown", (e) => e.key === "Enter" && !e.isComposing && go.click()));
+  go.onclick = async () => {
+    const pw = $<HTMLInputElement>("#ob-pw").value;
+    if (pw !== $<HTMLInputElement>("#ob-pw2").value) return void ($("#ob-err").textContent = TD.obDiff);
+    let path: string | null = null;
+    const err = await busy(go, TD.obBusy, async () => {
+      path = await api.otpBackupExport(pw);
+    });
+    if (err) return void ($("#ob-err").textContent = err);
+    // 选位置时点了取消
+    if (!path) return;
+    const p: string = path;
+    dialog(`<h4>${TD.obDone}</h4><p class="path">${esc(p)}</p><p>${TD.obKeep}</p>
+      <div class="acts"><button type="button" class="btn" id="ob-open">${icon("folder-open")}${TD.exOpen}</button><button type="button" class="btn pri" data-close>${T.done}</button></div>`);
+    $("#ob-open").onclick = () => api.revealPath(p).catch((e) => toast(errText(e)));
+  };
+}
+
+/** 从 2FA 备份导回：选文件 → 输密码 → 导回（已经有的不重复加） */
+async function pickOtpRestore() {
+  const path = await api.otpBackupPick().catch(() => null);
+  if (!path) return;
+  dialog(`<h4>${TD.orTitle}</h4><p class="path">${esc(path)}</p><p>${TD.orWhy}</p>
+    <input class="field" type="password" id="or-pw" placeholder="${TD.orPh}" autocomplete="off">
+    <p class="fhelp err" id="or-err"></p>
+    <div class="acts"><button type="button" class="btn" data-close>${T.cancel}</button><button type="button" class="btn pri" id="or-go">${TD.orGo}</button></div>`);
+  const pw = $<HTMLInputElement>("#or-pw");
+  const go = $<HTMLButtonElement>("#or-go");
+  pw.focus();
+  pw.addEventListener("keydown", (e) => e.key === "Enter" && !e.isComposing && go.click());
+  go.onclick = async () => {
+    let r: OtpAdded | null = null;
+    const err = await busy(go, TD.orBusy, async () => {
+      r = await api.otpBackupImport(path, pw.value);
+    });
+    if (err) return void ($("#or-err").textContent = err);
+    const done: OtpAdded = r!;
+    hideModal();
+    toast(TD.orDone(done.ids.length, done.skipped));
+  };
 }
 
 /** 从导出包恢复：选包 → 看看里面有什么、选合并还是替换 → 恢复 */
@@ -1407,6 +1552,10 @@ body.addEventListener("click", async (e) => {
       return void showExport();
     case "s-restore":
       return void pickRestore();
+    case "s-otpbk":
+      return showOtpBackup();
+    case "s-otprs":
+      return void pickOtpRestore();
     case "s-bkdir":
       return void api.openPath(b.dataset.dir ?? "").catch((err) => toast(errText(err)));
     case "s-path":
@@ -1449,8 +1598,6 @@ body.addEventListener("change", async (e) => {
   if (!k || !S.settings) return;
   (S.settings as unknown as Record<string, unknown>)[k] = "num" in el.dataset ? Number(el.value) : el.value.trim();
   if (await saveSettings()) toast(T.saved);
-  // 选了「不分类」就没有「『全部』里也显示」那一行；分类列表上的「提醒的图片放这里」跟着换
-  if (k === "pic_cat") await renderSettings();
   if (k === "sound_kind") trySound(S.settings.sound_kind);
   else if (k === "sound_urgent") trySound(S.settings.sound_urgent, !S.settings.sound_urgent);
   else if (k === "sound_volume") trySound(S.settings.sound_kind);

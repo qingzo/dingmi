@@ -106,6 +106,22 @@ describe("别的", () => {
     expect(label({ kind: "month_nth", nth: -1, days: [5] })).toBe("每月最后一个周五");
     expect(label({ kind: "month_nth", nth: 1, days: [1] })).toBe("每月第一个周一");
     expect(label({ kind: "lunar_yearly", month: 1, monthday: 3 })).toBe("每年农历正月初三 · 11月6日");
+    // 每月好几天（需求-1.x 第 47.4 节）
+    expect(label({ kind: "monthly", monthday: 15 })).toBe("每月 15 号");
+    expect(label({ kind: "monthly", monthday: 1, monthdays: [1, 5, 7] })).toBe("每月 1、5、7 号");
+    expect(label({ kind: "monthly", monthday: 1, monthdays: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15] })).toBe("每月 1–10 号、15 号");
+    expect(label({ kind: "monthly", monthday: 15, monthdays: [15, 32] })).toBe("每月 15 号、最后一天");
+  });
+
+  it("AI 给的每月好几天整理成一条（需求-1.x 第 47.4 节）", () => {
+    const ai = (repeat: object) => (normalizeAI({ items: [{ type: "reminder", title: "x", due: "2026-11-07 09:00", repeat }] }, [], dt(NOW)) as ParsedReminder[])[0];
+    const a = ai({ kind: "monthly", monthday: 1, monthdays: [7, 1, 5, 5] });
+    expect([a.repeat.monthday, a.repeat.monthdays, a.due]).toEqual([1, [1, 5, 7], "2026-11-07 09:00"]);
+    // 只有一天的照旧是 monthday；只有最后一天的是 month_last；以前 AI 给 monthly 填的周几不当成几号
+    expect(ai({ kind: "monthly", monthday: 0, monthdays: [20] }).repeat).toMatchObject({ kind: "monthly", monthday: 20, monthdays: [] });
+    expect(ai({ kind: "monthly", monthdays: [32] }).repeat.kind).toBe("month_last");
+    const c = ai({ kind: "monthly", monthday: 15, days: [3] });
+    expect([c.repeat.monthday, c.repeat.monthdays ?? [], c.due]).toEqual([15, [], "2026-11-15 09:00"]);
   });
 
   it("AI 返回的新周期类型和字段都认", () => {

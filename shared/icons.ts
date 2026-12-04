@@ -28,6 +28,7 @@ import {
   ClipboardList,
   ClipboardPaste,
   Clock,
+  ClockAlert,
   Cloud,
   CloudOff,
   Code,
@@ -85,6 +86,7 @@ import {
   Paperclip,
   Pencil,
   Pin,
+  PinOff,
   Play,
   Timer,
   Plus,
@@ -105,6 +107,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  ShieldPlus,
   Signal,
   Smartphone,
   Sparkles,
@@ -131,6 +134,13 @@ import {
   X,
   Zap,
   type IconNode,
+  // 改成待办、右键菜单、多选（需求-1.x 第 47 节）
+  CircleOff,
+  FolderInput,
+  ListChecks,
+  ListTodo,
+  Tag,
+  Text,
 } from "lucide";
 
 const ICONS = {
@@ -161,6 +171,7 @@ const ICONS = {
   "clipboard-list": ClipboardList,
   "clipboard-paste": ClipboardPaste,
   "clock": Clock,
+  "clock-alert": ClockAlert,
   "cloud": Cloud,
   "cloud-off": CloudOff,
   "code": Code,
@@ -218,6 +229,7 @@ const ICONS = {
   "paperclip": Paperclip,
   "pencil": Pencil,
   "pin": Pin,
+  "pin-off": PinOff,
   "play": Play,
   "timer": Timer,
   "plus": Plus,
@@ -238,6 +250,7 @@ const ICONS = {
   "shield": Shield,
   "shield-alert": ShieldAlert,
   "shield-check": ShieldCheck,
+  "shield-plus": ShieldPlus,
   "signal": Signal,
   "smartphone": Smartphone,
   "sparkles": Sparkles,
@@ -263,6 +276,12 @@ const ICONS = {
   "wifi-off": WifiOff,
   "x": X,
   "zap": Zap,
+  "circle-off": CircleOff,
+  "folder-input": FolderInput,
+  "list-checks": ListChecks,
+  "list-todo": ListTodo,
+  "tag": Tag,
+  "text": Text,
 } satisfies Record<string, IconNode>;
 
 export type IconName = keyof typeof ICONS;

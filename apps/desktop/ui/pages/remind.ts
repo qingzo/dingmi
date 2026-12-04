@@ -100,7 +100,7 @@ function renderCard(r: Reminder) {
       <div class="title">${esc(r.title)}${running ? `<span class="ask">${T.stillAsk}</span>` : ""}</div>${detailHtml(r.detail)}</div>
       ${next.length ? `<span class="more">${T.more(next.length)}</span>` : ""}</div>
     ${meta ? `<div class="meta">${meta}</div>` : ""}
-    ${note ? `<button class="link" data-note="${note.id}">${icon("notebook-pen")}<span>${esc(note.title || "")}</span><small>${T.openNote}</small></button>${picsHtml(note)}` : ""}
+    ${note ? `<button class="link" data-note="${note.id}">${icon("notebook-pen")}<span>${esc(note.title || "")}</span><small>${T.openNote}</small></button>` : ""}${picsHtml(r)}
     <div class="acts">${
       running
         ? `<button class="btn pri" data-act="done">${icon("check")}${T.stillDone}</button>
@@ -333,10 +333,10 @@ function playRing() {
 card.addEventListener("pointerdown", () => stopRing());
 window.addEventListener("keydown", () => stopRing());
 
-/** 关联笔记里的图片（需求-1.x 第 42.6 节）：卡片上放前三张小图，点了打开笔记 */
-function picsHtml(n: Note): string {
-  const files = [...n.body.matchAll(/!\[[^\]]*\]\(att:([\w.-]+)\)/g)].map((x) => x[1]).slice(0, 3);
-  return files.length ? `<div class="cpics">${files.map((f) => `<img src="${attachmentSrc(f)}" alt="" data-note="${n.id}">`).join("")}</div>` : "";
+/** 待办自己带的图片（需求-1.x 第 47.1 节）：卡片上放前三张小图，点了到主窗口打开这条待办的详情 */
+function picsHtml(r: Reminder): string {
+  const files = (r.pics ?? []).slice(0, 3);
+  return files.length ? `<div class="cpics">${files.map((f) => `<img src="${attachmentSrc(f)}" alt="" data-rpic="${r.id}">`).join("")}</div>` : "";
 }
 
 /** 备注：文字照原样，子项列出来、标出勾了几个（需求-1.x 第 42.1 节）；卡片上只看，勾要到主窗口里 */
@@ -361,6 +361,9 @@ card.addEventListener("click", async (e) => {
   if (el.closest("#pk-go")) return pickGo();
   const quick = el.closest<HTMLElement>("[data-until]");
   if (quick) return act("snooze_to", quick.dataset.until);
+  // 点小图：主窗口打开这条待办（main.ts 收到 nav 事件 { view: "reminders", reminderId }）
+  const rpic = el.closest<HTMLElement>("[data-rpic]");
+  if (rpic) return api.openMainNav("reminders", undefined, Number(rpic.dataset.rpic));
   const note = el.closest<HTMLElement>("[data-note]");
   // 到主窗口里「只看」：图片排好了显示（单独的笔记窗口是写 Markdown 的，图片是一行字，需求-1.x 第 42.6 节）
   if (note) return api.openMainNav("notes", Number(note.dataset.note));

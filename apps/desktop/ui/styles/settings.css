@@ -115,7 +115,6 @@ h5.flash { color: var(--accent-ink); }
 /* 笔记文件夹按层缩进（需求-1.x 第 45.3 节） */
 .catrow[data-kind="ncat"] { padding-left: calc(var(--d, 0) * 22px); }
 .catrow .nm small { margin-left: 4px; color: var(--ink-3); font-size: calc(11.5px * var(--fs)); }
-.catrow .nm .picmark { margin-left: 8px; padding: 1px 8px; border-radius: var(--r-pill); background: var(--accent-soft); color: var(--accent-ink); }
 .catrow > .field { flex: 1; max-width: 220px; height: 30px; }
 .catrow > small { flex: 1; color: var(--ink-3); }
 .catrow .btn.add { margin-left: -10px; }
@@ -187,6 +186,12 @@ h5.flash { color: var(--accent-ink); }
 .field .pwm.ok { color: var(--ok); }
 .field .pwm:empty { display: none; }
 /* 合并 / 替换：单选 */
+/* 对话框里的一个勾（导出全部的「带上 2FA 密钥」） */
+.ck { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border-radius: var(--r-md); background: var(--surf-2); margin: 4px 0 8px; font-size: calc(13px * var(--fs)); cursor: pointer; }
+.ck input { accent-color: var(--accent); margin-top: 3px; }
+.ck small { display: block; color: var(--ink-3); font-size: calc(11.5px * var(--fs)); }
+.ck.warn { background: var(--warn-soft); }
+.ck.warn small { color: var(--warn); }
 .choice { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 10px 0; border: 0; background: none; color: var(--ink); text-align: left; }
 .choice + .choice { border-top: 1px solid var(--line); }
 .choice .radio { margin-top: 2px; }
@@ -230,6 +235,13 @@ h5.flash { color: var(--accent-ink); }
 .srow.ldrop { margin: 6px 0; padding: 12px 14px; border: 1.5px dashed var(--line-2); border-radius: var(--r-md); color: var(--ink-2); gap: 10px; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
 .srow.ldrop + .srow { border-top: 0; }
 .srow.ldrop .lucide { color: var(--ink-3); }
+/* 扫描的文件夹（需求-1.x 第 47.3 节）：找到的程序一个个小标签，没收的划掉 */
+.srow.lrow > .lucide { width: 16px; height: 16px; color: var(--ink-2); flex: none; }
+.dirlook { border: 0; background: none; padding: 0; font: inherit; color: var(--accent-ink); cursor: pointer; }
+.dirlook:hover { text-decoration: underline; }
+.srow.dirfound { flex-wrap: wrap; gap: 6px; padding-left: 44px; border-top: 0; }
+.dirfound span { font-size: calc(12px * var(--fs)); line-height: 22px; padding: 0 9px; border: 1px solid var(--line-2); border-radius: var(--r-pill); background: var(--surf-2); }
+.dirfound span.no { color: var(--ink-4); text-decoration: line-through; background: none; border-style: dashed; }
 .srow.ldrop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
 .srow.ldrop.over .lucide { color: var(--accent-ink); }
 

@@ -1,6 +1,6 @@
 // 一句话直接保存：快捷框和桌面组件共用。一边打字一边预览会被理解成什么，回车后由 AI（或本地规则）拆开存好
-import { api, newNote, type Device, type Note, type Reminder, type Settings } from "./api";
-import { guessNoteCat, parseLocal, saveParsed, smartParse, type ParsedItem, type ParsedNote } from "./parse";
+import { api, newNote, type Device, type Note, type Reminder } from "./api";
+import { guessNoteCat, parseLocal, saveParsed, smartParse, wholeTodo, type ParsedItem, type ParsedNote } from "./parse";
 import { friendlyDay, friendlyDT, isRecurring, NO_DATE, repeatLabel } from "@shared/util";
 
 /** 本地规则先猜一下：会不会记成提醒（几点、怎么重复、只在哪台电脑）、顺不顺便记笔记 */
@@ -53,25 +53,25 @@ export interface Saved {
   aiFailed: boolean;
 }
 
-/** 拆开存好；asNote 时只记成笔记；带着图片的放进一条笔记 */
-export async function quickSaveAll(v: string, useAI: boolean, devices: Device[], asNote = false, pics: Pic[] = []): Promise<Saved> {
-  const res = asNote ? { items: [noteOnly(v)], error: undefined } : await smartParse(v, useAI, 12000, devices);
+/** 拆开存好；asNote 时只记成笔记，"todo" 时整句记成一条待办（快捷框里按 Tab 换的，需求-1.x 第 47.1 节）；带着的图片挂在记下的待办上（attachPics） */
+export async function quickSaveAll(v: string, useAI: boolean, devices: Device[], asNote: boolean | "todo" = false, pics: Pic[] = []): Promise<Saved> {
+  const res = asNote === "todo" ? { items: [wholeTodo(v)], error: undefined } : asNote ? { items: [noteOnly(v)], error: undefined } : await smartParse(v, useAI, 12000, devices);
   const saved = await saveParsed(res.items);
   if (pics.length) await attachPics(saved, v, pics);
   return { items: res.items, ...saved, aiFailed: useAI && !asNote && !!res.error };
 }
 
-/** 提醒加图片时新建的笔记放进哪个分类（需求-1.x 第 45 节）；没设、分类被删了就不分类 */
-export const picCat = (s: Settings | null | undefined) => (s?.pic_cat && s.note_cats.some((t) => t.id === s.pic_cat) ? s.pic_cat : null);
-
-/** 图片放进笔记（需求-1.x 第 42.6 节）：拆出了笔记就放进第一条；只拆出了提醒，就新建一条笔记（标题同第一条提醒，正文是原话）关联它，
- *  放进「提醒附图」（第 45 节） */
-async function attachPics(saved: { reminders: Reminder[]; notes: Note[] }, v: string, pics: Pic[]) {
+/** 带着的图片（需求-1.x 第 47.1 节）：记下了待办（一句话的、按 Tab 记成待办的）就挂在第一条待办上；只记成了笔记就放进第一条笔记，
+ *  接在正文后面；什么都没记下（只粘了图、没写字）就新建一条笔记放进去 */
+export async function attachPics(saved: { reminders: Reminder[]; notes: Note[] }, v: string, pics: Pic[]) {
+  const r = saved.reminders[0];
+  if (r) {
+    for (const p of pics) await api.addReminderPic(p.bytes, p.mime, r.uid, p.name);
+    return;
+  }
   let note = saved.notes[0];
   if (!note) {
-    const r = saved.reminders[0];
-    const tag = r ? picCat(await api.getSettings().catch(() => null)) : null;
-    note = await api.saveNote(newNote({ title: r?.title ?? v.split("\n")[0].slice(0, 20), body: v, tag, reminder_id: r?.id ?? null }));
+    note = await api.saveNote(newNote({ title: v.split("\n")[0].slice(0, 20), body: v }));
     saved.notes.push(note);
   }
   const md: string[] = [];

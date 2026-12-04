@@ -19,11 +19,16 @@ export const T = {
 
   // 结果
   rec: (title: string) => `记下来：${title}`,
-  reminder: "提醒",
+  /** 写了时间的待办（需求-1.x 第 47.1 节：提醒改叫待办，到点照旧叫你） */
+  reminder: "待办",
   note: "笔记",
-  noTime: "没有时间，存成一条笔记；开头写「待办」就记成待办",
+  /** 为什么存成笔记（parse.ts 的 noteWhy） */
+  noteWhy: { head: "「笔记」开头", long: "好几行或者超过 40 个字", link: "只有一个链接" },
+  /** 存成笔记的，按 Tab 换成待办 */
+  asTodo: "记成待办",
+  asTodoSub: "整句记成一条没定时间的待办",
   todo: "待办",
-  todoWhen: "有空再做",
+  todoWhen: "没定时间，有空再做",
   dayOnly: "那天不弹窗",
   urgent: "紧急",
   count: (n: number) => `一共 ${n} 条`,
@@ -33,7 +38,7 @@ export const T = {
   /** 说得含糊时黄色小条：parse.ts 给的「没听清具体时间，先定在明天 9:00」后面接这句 */
   guessTail: "，接着补一句就行",
   noteOnly: "只记成笔记",
-  noteOnlySub: "不设提醒，整句存成一条笔记",
+  noteOnlySub: "不记成待办，整句存成一条笔记",
   blankNote: "空白笔记",
   remDone: "做完了",
 
@@ -45,15 +50,15 @@ export const T = {
   webFail: (why: string) => `打不开浏览器：${why}`,
 
   // ? 开头搜索
-  searchHint: "打要找的字，笔记和提醒一起搜",
+  searchHint: "打要找的字，待办和笔记一起搜",
   // 带着的图片（需求-1.x 第 42.6 节）
   picName: "截图",
   picDel: "不要这张图",
-  picNote: "回车时图片放进一条笔记；拆出提醒的，笔记跟着提醒",
+  picNote: "回车时图片跟着这句话：记成待办就挂在待办上，记成笔记就放进笔记",
   picFull: (n: number) => `最多带 ${n} 张图`,
   picSame: "这张图已经贴过了",
   picOnly: "存成笔记",
-  picOnlySub: "还没写字：图片存成一条笔记；写一句带时间的话，就是提醒加上这条带图的笔记",
+  picOnlySub: "还没写字：图片存成一条笔记；写一句话，就是带着这些图的待办",
   // 搜文件（需求-1.x 第 21 节）
   files: "搜文件",
   fileHint: "打文件名，比如「f 合同」；用 Everything 时也能写 *.pdf、ext:docx 合同",
@@ -69,6 +74,34 @@ export const T = {
   fileNoted: (name: string) => `「${name}」放进笔记本了`,
   filePinned: (name: string) => `「${name}」放进常用了`,
   fileFail: (why: string) => `没成：${why}`,
+  // 2FA（需求-1.x 第 46 节）
+  otp: "2FA",
+  otpLeft: (s: number) => `2FA · ${s} 秒后换`,
+  otpSoon: (s: number, next: string) => `还剩 ${s} 秒，下一个 ${next}`,
+  otpHint: "打名字筛选，回车复制验证码",
+  otpNone: "还没有 2FA：截下网站给的二维码，粘到快捷框里就能加",
+  otpNoHit: (q: string) => `没有叫「${q}」的 2FA`,
+  otpCopied: (name: string) => `复制了 ${name} 的验证码`,
+  otpCopiedSub: "去网页上粘贴就行，20 秒后从剪贴板里清掉",
+  otpAdd: (name: string, acct: string) => `添加 2FA：${name}${acct ? `（${acct}）` : ""}`,
+  otpAddSub: "加好后网站要你确认的话，验证码就是右边这个",
+  otpAddMany: (n: number) => `导入 ${n} 个 2FA`,
+  otpAddManySub: (skipped: string[]) => `从别的验证器搬过来${skipped.length ? `；${skipped.join("、")} 叮咪不支持，留在原来的 App 里` : ""}`,
+  otpAddBare: "添加 2FA：用这串密钥",
+  otpAddBareSub: "回车后在主窗口里写个名字",
+  otpExists: "这个 2FA 已经有了",
+  otpAllExist: (n: number) => (n > 1 ? `这 ${n} 个 2FA 都已经有了` : "这个 2FA 已经有了"),
+  otpPicNote: "认出来是 2FA 二维码：回车加进 2FA，不存成笔记",
+  otpAdded: (name: string) => `加好了 ${name} 的 2FA`,
+  otpAddedMany: (n: number, skipped: number) => `导入了 ${n} 个 2FA${skipped ? `，${skipped} 个已经有了` : ""}`,
+  otpConfirm: (code: string) => `网站要你确认的话，验证码是 ${code}`,
+  otpRecovery: "网站给的恢复码记下来了吗？手机丢了、叮咪的数据没了，靠它登录。",
+  otpCopyCode: "复制验证码",
+  otpCopiedShort: "复制了",
+  otpToNote: "恢复码记进笔记",
+  otpLater: "以后再说",
+  otpNoteTitle: (name: string) => `${name} 恢复码`,
+  otpFail: (why: string) => `没成：${why}`,
   searching: "正在找…",
   notFound: (mascot: boolean) => (mascot ? "没找到呀，换个说法试试？" : "没有找到，换个说法试试。"),
 
@@ -81,6 +114,7 @@ export const T = {
     saveVague: "先这样记下",
     vagueTip: "接着打「周三」之类的，预览马上变",
     noteOnly: "只记成笔记",
+    asTodo: "记成待办",
     pick: "选",
     space: "空格",
     open: "打开",
@@ -95,6 +129,9 @@ export const T = {
     webWhere: "关键字在 设置 → 快捷框 里改",
     filePrefix: "开头搜文件",
     copyPath: "复制路径",
+    otpCopy: "复制验证码",
+    otpPaste: "复制并粘回去",
+    otpAdd: "添加",
   },
 
   // 记的时候
@@ -108,7 +145,7 @@ export const T = {
   savedNote: (mascot: boolean) => (mascot ? "搞定！记进笔记本了" : "已存进笔记本"),
   savedTodo: (mascot: boolean) => (mascot ? "搞定！放进待办了" : "已放进待办"),
   savedDay: (mascot: boolean, day: string) => (mascot ? `搞定！${day}那天放在「今天」里` : `已记好：${day}那天放在「今天」里`),
-  savedGuess: "时间是先定的，在提醒列表里能改",
+  savedGuess: "时间是先定的，在待办列表里能改",
   savedAlsoNote: "也记了一条笔记",
   aiFailed: "AI 这次没回话，按本地规则记的",
   undo: "撤销",

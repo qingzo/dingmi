@@ -439,6 +439,67 @@ pub fn grab_selection(pressed: impl FnOnce()) -> Option<String> {
     None
 }
 
+/// 把验证码放进剪贴板（2FA，需求-1.x 第 46 节）：不进 Win + V 的剪贴板历史、不同步到微软的云剪贴板。放好了回 true
+#[cfg(windows)]
+pub fn set_clipboard_secret(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let fmt = |name: &str| {
+        let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: 以 0 结尾的 UTF-16 字符串
+        unsafe { RegisterClipboardFormatW(w.as_ptr()) }
+    };
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect();
+    let mut items = vec![(13, bytes)];
+    for name in ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+        let f = fmt(name);
+        if f != 0 {
+            items.push((f, 0u32.to_le_bytes().to_vec()));
+        }
+    }
+    clip::restore(&items);
+    clip::text().as_deref() == Some(text)
+}
+
+#[cfg(windows)]
+pub fn clipboard_text() -> Option<String> {
+    clip::text()
+}
+
+/// 清空剪贴板（复制的验证码过了一会儿还在里面时）
+#[cfg(windows)]
+pub fn clear_clipboard() {
+    clip::restore(&[]);
+}
+
+/// 按一下 Ctrl+V（2FA 粘回原来的地方）。先等按着的 Alt、Shift 这些松开，不然会变成别的组合键
+#[cfg(windows)]
+pub fn press_paste() {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+    let held = || [VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|&k| unsafe { GetAsyncKeyState(k as i32) } < 0);
+    let start = Instant::now();
+    while held() && start.elapsed() < Duration::from_millis(800) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    clip::press_paste();
+}
+
+#[cfg(not(windows))]
+pub fn set_clipboard_secret(_text: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_text() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn clear_clipboard() {}
+
+#[cfg(not(windows))]
+pub fn press_paste() {}
+
 #[cfg(windows)]
 mod clip {
     use std::thread::sleep;
@@ -560,6 +621,17 @@ mod clip {
             CloseClipboard();
         }
         out
+    }
+
+    /// 按一下 Ctrl+V（粘贴）
+    pub fn press_paste() {
+        let key = |vk: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } },
+        };
+        let inputs = [key(VK_CONTROL, false), key(b'V' as u16, false), key(b'V' as u16, true), key(VK_CONTROL, true)];
+        // SAFETY: 数组长度和结构体大小都正确
+        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
     }
 
     /// 按一下 Ctrl+Insert（复制）

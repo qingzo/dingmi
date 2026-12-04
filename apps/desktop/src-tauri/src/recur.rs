@@ -47,8 +47,13 @@ pub fn matches(r: &Repeat, base: NaiveDate, d: NaiveDate) -> bool {
             weeks.rem_euclid(n) == 0
         }
         "monthly" => {
+            // 选了好几天的（32 是最后一天）：这个月没有的日子挪到月底，同一天只算一次
+            let last = last_day_of_month(d);
+            if !r.monthdays.is_empty() {
+                return r.monthdays.iter().any(|&x| x >= 1 && d.day() == x.min(last));
+            }
             let want = if r.monthday == 0 { base.day() } else { r.monthday };
-            d.day() == want.min(last_day_of_month(d))
+            d.day() == want.min(last)
         }
         "interval" => {
             let n = r.every.max(1) as i64;
@@ -97,6 +102,39 @@ pub fn next_after(r: &Repeat, due: NaiveDateTime, after: NaiveDateTime) -> Optio
     None
 }
 
+/// 每月选的几天写成一句话里的那段：「1、5、7 号」「1–10 号、15 号」「15 号、最后一天」（32 是最后一天）。
+/// 连着三天以上的写成一段；和 shared/recur.ts 的 monthdaysText 一样
+pub fn monthdays_text(days: &[u32]) -> String {
+    let mut ds: Vec<u32> = days.iter().copied().filter(|&x| (1..=31).contains(&x)).collect();
+    ds.sort();
+    ds.dedup();
+    let mut toks = Vec::new();
+    let mut range = false;
+    let mut i = 0;
+    while i < ds.len() {
+        let mut j = i;
+        while j + 1 < ds.len() && ds[j + 1] == ds[j] + 1 {
+            j += 1;
+        }
+        if j - i >= 2 {
+            toks.push(format!("{}–{}", ds[i], ds[j]));
+            range = true;
+        } else {
+            toks.extend(ds[i..=j].iter().map(|x| x.to_string()));
+        }
+        i = j + 1;
+    }
+    let nums = if toks.is_empty() {
+        String::new()
+    } else if range {
+        toks.iter().map(|t| format!("{t} 号")).collect::<Vec<_>>().join("、")
+    } else {
+        format!("{} 号", toks.join("、"))
+    };
+    let last = if days.contains(&32) { "最后一天" } else { "" };
+    [nums.as_str(), last].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("、")
+}
+
 /// 新建或修改周期提醒时，把开始时间对齐到第一个符合规则、且不早于现在的时间。
 pub fn normalize(r: &Repeat, due: NaiveDateTime, now: NaiveDateTime) -> NaiveDateTime {
     if !r.is_recurring() {
@@ -143,6 +181,56 @@ mod tests {
         let r = Repeat { kind: "monthly".into(), monthday: 31, ..Default::default() };
         let n = next_after(&r, dt("2026-10-31 09:00"), dt("2026-10-31 10:00")).unwrap();
         assert_eq!(n, dt("2026-11-30 09:00"));
+    }
+
+    #[test]
+    fn monthly_several_days() {
+        // 每月 1、5、7 号（需求-1.x 第 47.4 节）
+        let r = Repeat { kind: "monthly".into(), monthday: 1, monthdays: vec![1, 5, 7], ..Default::default() };
+        let n = next_after(&r, dt("2026-12-01 09:00"), dt("2026-12-01 10:00")).unwrap();
+        assert_eq!(n, dt("2026-12-05 09:00"));
+        let n = next_after(&r, dt("2026-12-01 09:00"), dt("2026-12-07 10:00")).unwrap();
+        assert_eq!(n, dt("2027-01-01 09:00"));
+        // 1 号到 10 号天天响
+        let r = Repeat { kind: "monthly".into(), monthday: 1, monthdays: (1..=10).collect(), ..Default::default() };
+        let n = next_after(&r, dt("2026-12-01 09:00"), dt("2026-12-04 10:00")).unwrap();
+        assert_eq!(n, dt("2026-12-05 09:00"));
+        let n = next_after(&r, dt("2026-12-01 09:00"), dt("2026-12-10 10:00")).unwrap();
+        assert_eq!(n, dt("2027-01-01 09:00"));
+    }
+
+    #[test]
+    fn monthly_days_past_month_end() {
+        // 30、31 号和最后一天（32）在 2 月都挪到 28 号，只响一次；15 号照常
+        let r = Repeat { kind: "monthly".into(), monthday: 15, monthdays: vec![15, 30, 31, 32], ..Default::default() };
+        let n = next_after(&r, dt("2027-02-15 09:00"), dt("2027-02-15 10:00")).unwrap();
+        assert_eq!(n, dt("2027-02-28 09:00"));
+        let n = next_after(&r, dt("2027-02-15 09:00"), dt("2027-02-28 10:00")).unwrap();
+        assert_eq!(n, dt("2027-03-15 09:00"));
+        // 3 月：30 号、31 号各一次
+        let n = next_after(&r, dt("2027-02-15 09:00"), dt("2027-03-15 10:00")).unwrap();
+        assert_eq!(n, dt("2027-03-30 09:00"));
+        let n = next_after(&r, dt("2027-02-15 09:00"), dt("2027-03-30 10:00")).unwrap();
+        assert_eq!(n, dt("2027-03-31 09:00"));
+    }
+
+    #[test]
+    fn monthly_ignores_stray_weekdays() {
+        // 以前 AI 给 monthly 也填了 days（周几）：照旧只看 monthday
+        let r = Repeat { kind: "monthly".into(), days: vec![3], monthday: 15, ..Default::default() };
+        let n = next_after(&r, dt("2026-12-15 09:00"), dt("2026-12-15 10:00")).unwrap();
+        assert_eq!(n, dt("2027-01-15 09:00"));
+    }
+
+    #[test]
+    fn monthdays_json_round_trip() {
+        // 只选一天的不写 monthdays，和旧版存的一样；好几天的写上，旧版读到不认识的字段照旧用 monthday
+        let one = Repeat { kind: "monthly".into(), monthday: 5, ..Default::default() };
+        assert!(!serde_json::to_string(&one).unwrap().contains("monthdays"));
+        let many = Repeat { kind: "monthly".into(), monthday: 1, monthdays: vec![1, 5, 32], ..Default::default() };
+        let s = serde_json::to_string(&many).unwrap();
+        assert!(s.contains(r#""monthdays":[1,5,32]"#));
+        assert_eq!(serde_json::from_str::<Repeat>(&s).unwrap(), many);
     }
 
     #[test]

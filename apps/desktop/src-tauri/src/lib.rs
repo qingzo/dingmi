@@ -12,6 +12,7 @@ mod links;
 mod location;
 mod lunar;
 mod onboard;
+mod otp;
 mod recur;
 mod restore;
 mod scheduler;
@@ -55,6 +56,8 @@ pub struct AppState {
     pub tray_icon: Mutex<(usize, usize, usize)>,
     /// 按快捷框的快捷键时从别的程序里带过来的选中文字，快捷框打开后取走
     pub flash_text: Mutex<Option<String>>,
+    /// 按的是 2FA 的快捷键：快捷框打开后直接列出 2FA（需求-1.x 第 46 节）
+    pub flash_otp: AtomicBool,
     pub last_ring: Mutex<Instant>,
     pub data_dir: PathBuf,
     /// 默认的数据位置（%APPDATA%\app.dingmi，调试版是 DINGMI_DATA_DIR）；换了位置的话这里只有 location.json
@@ -271,6 +274,7 @@ fn hotkey_label(name: &str) -> &'static str {
         "flash" => "快捷框",
         "qnote" => "快速记笔记",
         "main" => "打开主窗口",
+        "otp" => "打开 2FA",
         _ => "开关专注模式",
     }
 }
@@ -285,6 +289,7 @@ fn apply_hotkeys(app: &AppHandle, s: &Settings) -> Res<()> {
         ("qnote", &s.hk_qnote),
         ("main", &s.hk_main),
         ("focus", &s.hk_focus),
+        ("otp", &s.hk_otp),
     ] {
         let acc = acc.trim();
         if acc.is_empty() {
@@ -322,6 +327,7 @@ fn hotkey_mut<'a>(s: &'a mut Settings, name: &str) -> &'a mut String {
         "flash" => &mut s.hk_flash,
         "qnote" => &mut s.hk_qnote,
         "main" => &mut s.hk_main,
+        "otp" => &mut s.hk_otp,
         _ => &mut s.hk_focus,
     }
 }
@@ -337,7 +343,7 @@ fn first_run_hotkeys(app: &AppHandle, s: &mut Settings) {
     for (name, alts) in [
         ("flash", ["Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+Q"]),
         ("qnote", ["Ctrl+Alt+J", "Alt+Shift+N", "Ctrl+Alt+B"]),
-        ("main", ["Ctrl+Alt+K", "Alt+Shift+H", "Ctrl+Alt+Y"]),
+        ("main", ["Ctrl+Alt+K", "Alt+Shift+H", "Ctrl+Alt+M"]),
         ("focus", ["Ctrl+Alt+G", "Alt+Shift+F", "Ctrl+Alt+U"]),
     ] {
         if !failed(name) {
@@ -384,8 +390,15 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         .unwrap()
         .get(&sc.id())
         .copied();
+    // 有时按了快捷键叫不出快捷框（需求-1.x 第 47 节，原因还没找到）：记下每次收到的，没收到就是快捷键丢了
+    if matches!(name, Some("flash") | Some("otp")) {
+        diag::log("快捷键", format!("收到 {}", name.unwrap_or_default()));
+    } else if name.is_none() {
+        diag::log("快捷键", "收到一个没登记的快捷键");
+    }
     match name {
         Some("flash") => open_flash(app),
+        Some("otp") => open_flash_otp(app),
         Some("qnote") => win::toggle_qnote(app),
         Some("main") => match app.get_webview_window("main") {
             Some(w) if w.is_focused().unwrap_or(false) => {
@@ -419,6 +432,41 @@ fn open_flash(app: &AppHandle) {
             let _ = app.emit_to("flash", "flash-text", text);
         }
     });
+}
+
+/// 2FA 的默认快捷键被占了时换哪几个（settle_otp_hotkey）
+const OTP_HOTKEYS: [&str; 3] = ["Alt+Shift+Y", "Ctrl+Alt+O", "Ctrl+Shift+Y"];
+
+/// 有 2FA 以后第一次启动（新装、升级都是）：2FA 的默认快捷键被别的软件占了，悄悄换一个能用的；都不行就空着，
+/// 不弹提示（升级的人没设过它），「设置 → 通用」里能自己设。只做一次。要在登记别的快捷键、写提示之前做
+fn settle_otp_hotkey(app: &AppHandle, s: &mut Settings) {
+    if s.hk_otp_ready {
+        return;
+    }
+    s.hk_otp_ready = true;
+    let st = app.state::<AppState>();
+    let failed = |s: &Settings| {
+        let _ = apply_hotkeys(app, s);
+        st.hotkey_notice.lock().unwrap().as_deref().is_some_and(|e| e.contains(hotkey_label("otp")))
+    };
+    if failed(s) && !OTP_HOTKEYS.iter().any(|alt| {
+        s.hk_otp = alt.to_string();
+        !failed(s)
+    }) {
+        s.hk_otp.clear();
+    }
+    let _ = settings::save_local(&st.db.lock().unwrap(), s);
+    *st.settings.lock().unwrap() = s.clone();
+}
+
+/// 2FA 的快捷键：快捷框直接列出 2FA（快捷框里 take_flash_otp 取走这个记号）
+fn open_flash_otp(app: &AppHandle) {
+    app.state::<AppState>().flash_otp.store(true, Ordering::Relaxed);
+    if app.get_webview_window("flash").and_then(|w| w.is_visible().ok()).unwrap_or(false) {
+        let _ = app.emit_to("flash", "flash-open", ());
+    } else {
+        win::toggle_flash(app);
+    }
 }
 
 fn apply_autostart(on: bool) {
@@ -744,6 +792,244 @@ fn set_note_tag(app: AppHandle, st: tauri::State<AppState>, id: i64, tag: Option
     Ok(())
 }
 
+// ---------- 命令：2FA（需求-1.x 第 46 节） ----------
+
+/// 复制的验证码在剪贴板里放多久：过了还在里面就清掉
+const OTP_CLEAR_SECS: u64 = 20;
+
+#[derive(serde::Serialize)]
+struct OtpList {
+    items: Vec<otp::OtpView>,
+    /// 电脑时间比服务器快几秒（慢是负的），没对过是 null
+    clock_off: Option<i64>,
+}
+
+/// 全部 2FA 和现在的验证码（不带密钥）
+#[tauri::command]
+fn list_otps(st: tauri::State<AppState>) -> Res<OtpList> {
+    Ok(OtpList { items: otp::views(&st.db.lock().unwrap()).map_err(err)?, clock_off: otp::clock_off() })
+}
+
+/// 一段文字是不是 2FA（otpauth:// 链接、转移账号的链接、一串密钥）；不是回 null
+#[tauri::command]
+fn otp_recognize(st: tauri::State<AppState>, text: String) -> Res<Option<otp::Found>> {
+    let Some((items, skipped, bare)) = otp::recognize(&text) else { return Ok(None) };
+    otp::preview(&st.db.lock().unwrap(), items, skipped, bare).map(Some).map_err(err)
+}
+
+/// 粘进来的截图里有没有 2FA 的二维码（图片放在请求体里）；没有回 null
+#[tauri::command]
+async fn otp_scan(app: AppHandle, request: tauri::ipc::Request<'_>) -> Res<Option<otp::Found>> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("没收到图片".into());
+    };
+    let bytes = bytes.clone();
+    let texts = tauri::async_runtime::spawn_blocking(move || otp::scan(&bytes)).await.map_err(err)?;
+    let (mut items, mut skipped) = (Vec::new(), Vec::new());
+    for t in texts {
+        if let Some((i, s, false)) = otp::recognize(&t) {
+            items.extend(i);
+            skipped.extend(s);
+        }
+    }
+    if items.is_empty() && skipped.is_empty() {
+        return Ok(None);
+    }
+    let st = app.state::<AppState>();
+    let found = otp::preview(&st.db.lock().unwrap(), items, skipped, false).map_err(err)?;
+    Ok(Some(found))
+}
+
+#[derive(serde::Serialize)]
+struct OtpAdded {
+    ids: Vec<i64>,
+    /// 已经有了（密钥一样）没加的
+    skipped: usize,
+}
+
+fn add_otp_items(app: &AppHandle, items: &[otp::NewOtp]) -> Res<OtpAdded> {
+    let st = app.state::<AppState>();
+    let c = st.db.lock().unwrap();
+    let mut out = OtpAdded { ids: vec![], skipped: 0 };
+    for o in items {
+        match otp::add(&c, o)? {
+            Some(id) => out.ids.push(id),
+            None => out.skipped += 1,
+        }
+    }
+    drop(c);
+    notify_data(app);
+    Ok(out)
+}
+
+/// 加 2FA（认出来的、手填的）；密钥一样的已经有了就跳过
+#[tauri::command]
+fn add_otps(app: AppHandle, items: Vec<otp::NewOtp>) -> Res<OtpAdded> {
+    add_otp_items(&app, &items)
+}
+
+#[tauri::command]
+fn rename_otp(app: AppHandle, st: tauri::State<AppState>, id: i64, name: String, acct: String) -> Res<()> {
+    otp::rename(&st.db.lock().unwrap(), id, &name, &acct)?;
+    notify_data(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn pin_otp(app: AppHandle, st: tauri::State<AppState>, id: i64, pinned: bool) -> Res<()> {
+    otp::set_pinned(&st.db.lock().unwrap(), id, pinned).map_err(err)?;
+    notify_data(&app);
+    Ok(())
+}
+
+/// 拖完换顺序：ids 是新的顺序
+#[tauri::command]
+fn reorder_otps(app: AppHandle, st: tauri::State<AppState>, ids: Vec<i64>) -> Res<()> {
+    otp::reorder(&st.db.lock().unwrap(), &ids).map_err(err)?;
+    notify_data(&app);
+    Ok(())
+}
+
+/// 删掉一个 2FA：进回收站
+#[tauri::command]
+fn delete_otp(app: AppHandle, st: tauri::State<AppState>, id: i64) -> Res<()> {
+    otp::trash(&st.db.lock().unwrap(), id).map_err(err)?;
+    notify_data(&app);
+    Ok(())
+}
+
+/// 复制现在的验证码（回账号的名字）。`paste`：快捷框收起后替你按一下 Ctrl + V，粘回原来的地方。
+/// 过 20 秒剪贴板里还是这个验证码就清掉
+#[tauri::command]
+fn copy_otp(app: AppHandle, st: tauri::State<AppState>, id: i64, paste: bool) -> Res<String> {
+    let (code, name) = {
+        let c = st.db.lock().unwrap();
+        let x = otp::code_now(&c, id)?;
+        otp::touch(&c, id).map_err(err)?;
+        x
+    };
+    if !sys::set_clipboard_secret(&code) {
+        return Err("剪贴板被别的程序占着，再试一次".into());
+    }
+    std::thread::spawn(move || {
+        if paste {
+            if let Some(w) = app.get_webview_window("flash") {
+                let _ = w.hide();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            sys::press_paste();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(OTP_CLEAR_SECS));
+        if sys::clipboard_text().as_deref() == Some(code.as_str()) {
+            sys::clear_clipboard();
+        }
+    });
+    Ok(name)
+}
+
+/// 查看密钥（需求-1.x 第 46.4 节）：2FA 页点了「查看密钥」、确认过以后给这一个账号的密钥和链接。不记日志、不缓存
+#[tauri::command]
+fn otp_secret(st: tauri::State<AppState>, id: i64) -> Res<otp::OtpSecret> {
+    otp::secret_of(&st.db.lock().unwrap(), id).map_err(Into::into)
+}
+
+/// 复制密钥或链接：和复制验证码一样不进剪贴板历史，20 秒后剪贴板里还是它就清掉
+#[tauri::command]
+fn copy_otp_secret(st: tauri::State<AppState>, id: i64, uri: bool) -> Res<()> {
+    let s = otp::secret_of(&st.db.lock().unwrap(), id)?;
+    let text = if uri { s.uri } else { s.secret };
+    if !sys::set_clipboard_secret(&text) {
+        return Err("剪贴板被别的程序占着，再试一次".into());
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(OTP_CLEAR_SECS));
+        if sys::clipboard_text().as_deref() == Some(text.as_str()) {
+            sys::clear_clipboard();
+        }
+    });
+    Ok(())
+}
+
+/// 快捷框打开后看是不是按的 2FA 快捷键（取走记号）
+#[tauri::command]
+fn take_flash_otp(st: tauri::State<AppState>) -> bool {
+    st.flash_otp.swap(false, Ordering::Relaxed)
+}
+
+/// 选 2FA 备份文件的框：`save` 为 true 是「另存为」，默认 文档\叮咪导出\叮咪2FA备份_<日期>.dm2fa
+fn otp_backup_dialog(app: &AppHandle, save: bool) -> Option<PathBuf> {
+    use tauri_plugin_dialog::DialogExt;
+    let docs = app.path().document_dir().ok()?;
+    let dir = docs.join("叮咪导出");
+    let mut d = app
+        .dialog()
+        .file()
+        .set_title(if save { "2FA 备份存到哪" } else { "选择 2FA 备份文件" })
+        .add_filter("叮咪 2FA 备份", &["dm2fa"])
+        .set_directory(if dir.is_dir() { dir } else { docs });
+    if save {
+        d = d.set_file_name(format!("叮咪2FA备份_{}.dm2fa", Local::now().format("%Y%m%d")));
+    }
+    if let Some(w) = dialog_parent(app) {
+        d = d.set_parent(&w);
+    }
+    let picked = if save { d.blocking_save_file() } else { d.blocking_pick_file() };
+    picked.and_then(|f| f.into_path().ok())
+}
+
+/// 导出 2FA 备份：用密码锁好，存到选的位置。取消时为 null
+#[tauri::command]
+async fn otp_backup_export(app: AppHandle, password: String) -> Res<Option<String>> {
+    if password.chars().count() < 8 {
+        return Err("密码至少 8 位".into());
+    }
+    let items: Vec<otp::NewOtp> = otp::list(&app.state::<AppState>().db.lock().unwrap()).map_err(err)?.into_iter().map(|x| x.o).collect();
+    if items.is_empty() {
+        return Err("还没有 2FA，不用备份".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(mut p) = otp_backup_dialog(&app, true) else { return Ok(None) };
+        if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dm2fa")) {
+            let name = format!("{}.dm2fa", p.file_name().unwrap_or_default().to_string_lossy());
+            p.set_file_name(name);
+        }
+        let text = otp::seal_backup(&items, &password)?;
+        std::fs::write(&p, text).map_err(|e| format!("存不下：{e}"))?;
+        // 存好后「打开所在文件夹」要用
+        let p = p.display().to_string();
+        allow::grant(&p);
+        Ok(Some(p))
+    })
+    .await
+    .map_err(err)?
+}
+
+/// 选一个 2FA 备份文件，取消时为 null
+#[tauri::command]
+async fn otp_backup_pick(app: AppHandle) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || otp_backup_dialog(&app, false))
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.display().to_string())
+        .inspect(|p| allow::grant(p))
+}
+
+/// 从备份导回：密码不对回错；已经有的不重复加
+#[tauri::command]
+async fn otp_backup_import(app: AppHandle, path: String, password: String) -> Res<OtpAdded> {
+    if !allow::granted(&path) {
+        return Err("请先选一个备份文件".into());
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读不了这个文件：{e}"))?;
+    if meta.len() > 10 * 1024 * 1024 {
+        return Err("这不是叮咪的 2FA 备份文件".into());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| "这不是叮咪的 2FA 备份文件")?;
+    let items = tauri::async_runtime::spawn_blocking(move || otp::open_backup(&text, &password)).await.map_err(err)??;
+    add_otp_items(&app, &items)
+}
+
 /// 删掉一个笔记文件夹（需求-1.x 第 45.3 节）：里面的笔记和子文件夹放回上一层，不删笔记；返回挪了几篇笔记
 #[tauri::command]
 fn delete_note_folder(app: AppHandle, st: tauri::State<AppState>, id: String) -> Res<usize> {
@@ -786,6 +1072,8 @@ fn trash_action(app: AppHandle, st: tauri::State<AppState>, kind: String, id: i6
         ("reminder", "purge") => db::purge_reminder(&c, id),
         ("note", "restore") => db::restore_note(&c, id),
         ("note", "purge") => db::purge_note(&c, id),
+        ("otp", "restore") => otp::restore(&c, id),
+        ("otp", "purge") => otp::purge(&c, id),
         _ => return Err("不认识的操作".into()),
     };
     r.map_err(err)?;
@@ -876,6 +1164,79 @@ fn attach_files(app: AppHandle, st: tauri::State<AppState>, files: Vec<String>, 
     db::attach_to_note(&st.db.lock().unwrap(), &files, &note_uid).map_err(err)?;
     notify_data(&app);
     Ok(())
+}
+
+/// 给待办加一张图片（需求-1.x 第 47.1 节）：原始字节放在请求体里，请求头 x-mime / x-name（URL 编码过）/ x-reminder（待办的 uid）。
+/// 这条待办已经有一样的图片时不重复存，回已经有的那个文件名
+#[tauri::command]
+fn reminder_add_pic(app: AppHandle, st: tauri::State<AppState>, request: tauri::ipc::Request<'_>) -> Res<String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("没收到图片".into());
+    };
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let mime = header("x-mime").filter(|m| m.starts_with("image/")).ok_or("只能加图片")?;
+    let name = header("x-name").map(|n| links::percent_decode(&n)).unwrap_or_default();
+    let uid = header("x-reminder").unwrap_or_default();
+    let f = db::save_reminder_pic(&st.db.lock().unwrap(), &st.data_dir, &mime, &name, bytes, &uid)?;
+    notify_data(&app);
+    notify_queue(&app);
+    Ok(f)
+}
+
+/// 先存好的图片（快捷框粘的、手机发来的）挂到一条待办上
+#[tauri::command]
+fn reminder_attach_pics(app: AppHandle, st: tauri::State<AppState>, files: Vec<String>, reminder_uid: String) -> Res<()> {
+    db::attach_to_reminder(&st.db.lock().unwrap(), &files, &reminder_uid).map_err(err)?;
+    notify_data(&app);
+    notify_queue(&app);
+    Ok(())
+}
+
+/// 待办上去掉一张图片（直接彻底删除）
+#[tauri::command]
+fn reminder_drop_pic(app: AppHandle, st: tauri::State<AppState>, file: String) -> Res<()> {
+    db::drop_reminder_pic(&st.db.lock().unwrap(), &file).map_err(err)?;
+    notify_data(&app);
+    notify_queue(&app);
+    Ok(())
+}
+
+/// 提醒转成笔记：图片跟着进笔记、待办进回收站，回新笔记（撤销用 undo_convert）
+#[tauri::command]
+fn reminder_to_note(app: AppHandle, st: tauri::State<AppState>, id: i64, title: String, body: String, tag: Option<String>) -> Res<db::Note> {
+    let n = db::reminder_to_note(&st.db.lock().unwrap(), id, &title, &body, tag.as_deref()).map_err(err)?.ok_or("找不到这条待办")?;
+    notify_data(&app);
+    notify_queue(&app);
+    Ok(n)
+}
+
+/// 笔记转成待办：附件跟着到待办上、笔记进回收站，回新待办（撤销用 undo_convert）
+#[tauri::command]
+fn note_to_reminder(app: AppHandle, st: tauri::State<AppState>, id: i64, tag: Option<String>) -> Res<db::Reminder> {
+    let r = db::note_to_reminder(&st.db.lock().unwrap(), id, tag.as_deref()).map_err(err)?.ok_or("找不到这篇笔记")?;
+    notify_data(&app);
+    Ok(r)
+}
+
+/// 撤销转换：to_note 为 true 撤销「提醒转成笔记」，false 撤销「笔记转成待办」
+#[tauri::command]
+fn undo_convert(app: AppHandle, st: tauri::State<AppState>, to_note: bool, reminder_id: i64, note_id: i64) -> Res<()> {
+    db::undo_convert(&st.db.lock().unwrap(), to_note, reminder_id, note_id).map_err(err)?;
+    notify_data(&app);
+    notify_queue(&app);
+    Ok(())
+}
+
+/// 升级时「提醒附图」里搬回待办的有几篇（待办页顶上说一声）；0 是不用说
+#[tauri::command]
+fn todo_pics_tip(st: tauri::State<AppState>) -> u32 {
+    db::kv_get(&st.db.lock().unwrap(), settings::TODO_PICS_MOVED).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// 点了「知道了」：不再说
+#[tauri::command]
+fn todo_pics_tip_clear(st: tauri::State<AppState>) -> Res<()> {
+    db::kv_del(&st.db.lock().unwrap(), settings::TODO_PICS_MOVED).map_err(err)
 }
 
 #[tauri::command]
@@ -1049,7 +1410,7 @@ async fn export_pick(app: AppHandle, path: String) -> Option<String> {
 /// 导出全部：开着同步时先把还没下载到这台电脑的文件下载下来（下载不了的照常导出，在 说明.txt 里列出），
 /// 再复制一份数据库、打包。进度用 export-progress 事件告诉主窗口
 #[tauri::command]
-async fn export_all(app: AppHandle, path: String) -> Res<export::Exported> {
+async fn export_all(app: AppHandle, path: String, with_otp: Option<bool>) -> Res<export::Exported> {
     let out = PathBuf::from(path.trim());
     // 只导出到 export_default 给的、或者用户在「另存为」里选的位置
     if out.file_name().is_none() || !out.is_absolute() || !allow::granted(&path) {
@@ -1082,7 +1443,7 @@ async fn export_all(app: AppHandle, path: String) -> Res<export::Exported> {
         let mut progress = |p: export::Progress| {
             let _ = app2.emit("export-progress", p);
         };
-        let r = export::pack(&copy, &data_dir, &out, &version, Local::now().naive_local(), &mut progress);
+        let r = export::pack(&copy, &data_dir, &out, &version, Local::now().naive_local(), with_otp.unwrap_or(false), &mut progress);
         let _ = std::fs::remove_file(&copy);
         r
     })
@@ -1222,7 +1583,8 @@ fn get_settings(st: tauri::State<AppState>) -> Settings {
 // 下面几个命令可能会创建窗口，必须是 async：Windows 上在同步命令里建窗口会卡死
 #[tauri::command]
 async fn save_settings(app: AppHandle, st: tauri::State<'_, AppState>, mut settings: Settings) -> Res<()> {
-    settings.fix_pic_cat();
+    // 扫描的文件夹只能在 launcher_save 里改（要核对是用户选的），这里沿用现在的
+    settings.launcher.dirs = st.settings.lock().unwrap().launcher.dirs.clone();
     settings::save(&st.db.lock().unwrap(), &settings).map_err(err)?;
     let custom_changed = std::mem::replace(&mut *st.settings.lock().unwrap(), settings.clone()).launcher.custom != settings.launcher.custom;
     if custom_changed {
@@ -1304,6 +1666,8 @@ async fn open_flash_search(app: AppHandle, st: tauri::State<'_, AppState>) -> Re
 /// 快捷框打开后，取走按快捷键时带过来的选中文字
 #[tauri::command]
 fn take_flash_text(st: tauri::State<AppState>) -> Option<String> {
+    // 网页回话了：说明快捷框真的打开了（win::toggle_flash 拿它核对，需求-1.x 第 47 节）
+    win::flash_seen();
     st.flash_text.lock().unwrap().take()
 }
 
@@ -1558,6 +1922,19 @@ fn launcher_rescan(app: AppHandle) {
     launcher::rescan(&app);
 }
 
+/// 扫描的文件夹上一次找到了什么（设置里「看看找到了什么」）
+#[tauri::command]
+fn launcher_dirs() -> Vec<launcher::DirScan> {
+    launcher::dir_scans()
+}
+
+/// 设置里扫描的文件夹点「重新找」：找完再返回结果
+#[tauri::command]
+async fn launcher_scan_dirs(app: AppHandle) -> Res<Vec<launcher::DirScan>> {
+    tauri::async_runtime::spawn_blocking(move || launcher::scan_wait(&app)).await.map_err(err)?;
+    Ok(launcher::dir_scans())
+}
+
 /// 只改设置里启动器那部分（只存在这台电脑上）；自己加的变了就重新找一遍
 #[tauri::command]
 fn launcher_save(app: AppHandle, st: tauri::State<AppState>, config: launcher::Config) -> Res<()> {
@@ -1569,7 +1946,12 @@ fn launcher_save(app: AppHandle, st: tauri::State<AppState>, config: launcher::C
             diag::log("出错", format!("启动器要加一个没选过的位置，没有加：{}", bad.target));
             return Err("这个位置要从「选文件」「选文件夹」里选，或者拖进来".into());
         }
-        let changed = s.launcher.custom != config.custom;
+        // 扫描的文件夹（需求-1.x 第 47.3 节）：新加的只能是用户刚在对话框里选的（里面的程序都会进启动器、能打开）
+        if let Some(bad) = config.dirs.iter().find(|d| !s.launcher.dirs.contains(d) && !allow::granted(d)) {
+            diag::log("出错", format!("扫描的文件夹要加一个没选过的位置，没有加：{bad}"));
+            return Err("扫描的文件夹要从「加一个文件夹」里选".into());
+        }
+        let changed = s.launcher.custom != config.custom || s.launcher.dirs != config.dirs;
         s.launcher = config;
         (s.clone(), changed)
     };
@@ -2090,8 +2472,10 @@ pub fn run() {
             onboard::init(&conn, onboard::fresh(&conn))?;
             let show_onboard = onboard::pending(&conn);
             let mut settings: Settings = saved.unwrap_or_default();
-            // 先补上「提醒附图」：下面补建共用设置时不会传出一份缺了它的
-            settings::upgrade_pic_cat(&conn, &mut settings)?;
+            // 「提醒附图」里的图片搬回待办（需求-1.x 第 47.1 节）：要在下面别的升级存设置之前，1.0.13 的 pic_cat 还在设置原文里
+            settings::upgrade_todo_pics(&conn, &mut settings)?;
+            // 升级上来的：旧版跳过的 2FA 记录从服务器补回来（需求-1.x 第 46 节）
+            otp::resync_once(&conn)?;
             settings::ensure_shared(&conn, &settings, &device)?;
             settings::upgrade_note_cats(&conn, &mut settings)?;
             // 刚搬过家：自己选的提示音记的是原来的完整路径，跟着换
@@ -2120,6 +2504,7 @@ pub fn run() {
                 tray_tip: Mutex::new(String::new()),
                 tray_icon: Mutex::new((usize::MAX, 0, 0)),
                 flash_text: Mutex::new(None),
+                flash_otp: AtomicBool::new(false),
                 last_ring: Mutex::new(Instant::now()),
                 data_dir,
                 home,
@@ -2130,6 +2515,7 @@ pub fn run() {
                 focus_batch: Mutex::new(Vec::new()),
             });
             build_tray(&handle)?;
+            settle_otp_hotkey(&handle, &mut settings);
             if first_run {
                 first_run_hotkeys(&handle, &mut settings);
             } else {
@@ -2188,6 +2574,21 @@ pub fn run() {
             clear_tag,
             set_note_tag,
             delete_note_folder,
+            list_otps,
+            otp_recognize,
+            otp_scan,
+            add_otps,
+            rename_otp,
+            pin_otp,
+            reorder_otps,
+            delete_otp,
+            copy_otp,
+            copy_otp_secret,
+            otp_secret,
+            take_flash_otp,
+            otp_backup_export,
+            otp_backup_pick,
+            otp_backup_import,
             list_trash,
             trash_action,
             empty_trash,
@@ -2237,6 +2638,14 @@ pub fn run() {
             open_attachment,
             list_attachments,
             attach_files,
+            reminder_add_pic,
+            reminder_attach_pics,
+            reminder_drop_pic,
+            reminder_to_note,
+            note_to_reminder,
+            undo_convert,
+            todo_pics_tip,
+            todo_pics_tip_clear,
             export_default,
             export_pick,
             export_all,
@@ -2293,6 +2702,8 @@ pub fn run() {
             launcher_open,
             launcher_rescan,
             launcher_save,
+            launcher_dirs,
+            launcher_scan_dirs,
             folder_peek,
             open_path,
             pick_path,

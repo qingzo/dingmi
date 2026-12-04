@@ -1,4 +1,5 @@
 import { lunarLabel, toLunar } from "./lunar";
+import { monthdaysText } from "./recur";
 import type { Reminder, Repeat, Tag, TagDef } from "./types";
 
 // 分类：在「设置 → 分类」里自己增删改，几台电脑共用。提醒和笔记各一套（v0.3 起），每个窗口拿到设置后调用 setTags / setNoteCats
@@ -172,7 +173,7 @@ export function repeatLabel(r: Repeat, due?: string): string {
       return (n === 1 ? "每周" : `每${n === 2 ? "两" : ` ${n} `}周的周`) + days.map((x) => WD[x % 7]).join("、");
     }
     case "monthly":
-      return `每月 ${r.monthday || d?.getDate() || 1} 日`;
+      return r.monthdays?.length ? `每月 ${monthdaysText(r.monthdays)}` : `每月 ${r.monthday || d?.getDate() || 1} 号`;
     case "interval":
       return `每 ${Math.max(1, r.every)} 天`;
     case "yearly":

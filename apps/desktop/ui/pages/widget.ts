@@ -10,10 +10,10 @@ import { plain } from "@shared/md";
 import { cat, type CatMood } from "@shared/mascot";
 import { icon, type IconName } from "@shared/icons";
 import { editPins, initPins, setPinsConfig } from "../lib/pins";
-import { guess, quickSaveItems } from "../lib/quick";
+import { guess, picKey, quickSaveAll, type Pic } from "../lib/quick";
 import { T } from "../text/widget";
 import {
-  $, addDays, ago, clockText, dayStr, durText, esc, fireAt, friendlyDT, isLate, isRecurring, isRunning, isUndated, noteCatDef, parseDT, runMs, setNoteCats, setTags, tagColor, timeOf, weekdayCn,
+  $, addDays, ago, clockText, dayStr, durText, esc, fireAt, friendlyDT, isLate, isRecurring, isRunning, isUndated, NO_DATE, noteCatDef, parseDT, runMs, setNoteCats, setTags, tagColor, timeOf, weekdayCn,
 } from "@shared/util";
 
 const win = getCurrentWindow();
@@ -380,6 +380,37 @@ const inp = $<HTMLInputElement>("#inp");
 const pre = $("#pre");
 let preTimer = 0;
 
+/** 粘的截图（需求-1.x 第 47.2 节）：和快捷框一样最多 4 张、同一张不重复；地方小，输入框下面只写「已粘 N 张图」 */
+const PICS_MAX = 4;
+const pics: Pic[] = [];
+function renderPics() {
+  const box = $("#wpics");
+  box.hidden = !pics.length;
+  box.innerHTML = pics.length ? `${icon("image")}<span>${esc(T.pics(pics.length))}</span><button type="button" class="lnk" data-picsdrop>${esc(T.picsDrop)}</button>` : "";
+}
+// 剪贴板里有文字时照常粘文字
+inp.addEventListener("paste", async (e) => {
+  const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/"));
+  if (!files.length || e.clipboardData?.getData("text/plain").trim()) return;
+  e.preventDefault();
+  for (const f of files) {
+    if (pics.length >= PICS_MAX) {
+      pre.className = "pv bad";
+      pre.textContent = T.picsFull(PICS_MAX);
+      break;
+    }
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    if (!pics.some((p) => picKey(p.bytes) === picKey(bytes))) pics.push({ bytes, mime: f.type, name: f.name || T.picOnly });
+  }
+  renderPics();
+});
+$("#wpics").addEventListener("click", (e) => {
+  if (!(e.target as HTMLElement).closest("[data-picsdrop]")) return;
+  pics.length = 0;
+  renderPics();
+  inp.focus();
+});
+
 /** 回车：提醒 · 明天 09:00 */
 function preview(v: string) {
   if (!v) return "";
@@ -400,18 +431,21 @@ inp.addEventListener("input", () => {
 
 $("#form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const v = inp.value.trim();
-  if (!v || S.busy) return;
-  const useAI = !!S.settings?.ai_key;
+  const typed = inp.value.trim();
+  if ((!typed && !pics.length) || S.busy) return;
+  // 只粘了图、没写字：存成一条笔记（和快捷框一样）
+  const v = typed || T.picOnly;
+  const useAI = !!S.settings?.ai_key && !!typed;
   S.busy = true;
   inp.disabled = true;
   pre.className = "pv";
   pre.innerHTML = `<span class="spin"></span>${useAI ? T.thinking : T.saving}`;
   try {
-    const items = await quickSaveItems(v, useAI, S.devices);
+    const { items } = await quickSaveAll(v, useAI, S.devices, !typed, pics.splice(0));
+    renderPics();
     const r = items.find((i) => i.type === "reminder");
     const n = items.find((i) => i.type === "note");
-    pre.textContent = r && r.type === "reminder" ? T.savedRem(friendlyDT(r.due), r.title, !!n) : T.savedNote(n?.title || v);
+    pre.textContent = r && r.type === "reminder" ? (r.due === NO_DATE ? T.savedTodo(r.title) : T.savedRem(friendlyDT(r.due), r.title, !!n)) : T.savedNote(n?.title || v);
     pre.className = "pv ok";
     inp.value = "";
     preTimer = window.setTimeout(() => {
@@ -434,6 +468,8 @@ document.addEventListener("keydown", (e) => {
   if (document.activeElement === inp && !S.busy) {
     inp.value = "";
     pre.innerHTML = "";
+    pics.length = 0;
+    renderPics();
     inp.blur();
   }
 });

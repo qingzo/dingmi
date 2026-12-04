@@ -7,7 +7,7 @@ import { mascotOn, scaleWithFontSize } from "../lib/look";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { picCat, picKey, type Pic } from "../lib/quick";
+import { attachPics, picKey, type Pic } from "../lib/quick";
 import {
   api, errText, newNote, newReminder, type AttachmentInfo, type Checklist, type ChecklistId, type FocusInfo, type InboxEntry, type Nav, type Note, type Reminder, type Repeat,
   type RepeatKind, type Settings, type SyncStatus, type Tag, type TagDef, type TermsView, type TrashKind, type UpdateStatus,
@@ -30,8 +30,9 @@ import {
   noteCatAll, noteCatDef, noteCatDepth, noteCatHtml, noteCatKids, noteCatList, noteCatPath, noteCatUp, parseDT, repeatLabel, runMs, setNoteCats, setTags, TAG_COLORS, tagColor, tagHtml, tagList, timeOf,
   weekdayCn,
 } from "@shared/util";
-import { readRepeatExtras, REPEAT_KINDS, repeatExtrasHtml, showRepeatExtras } from "@shared/repeat-edit";
+import { bindMonthGrid, monthGridHtml, pickedMonthdays, readMonthly, readRepeatExtras, REPEAT_KINDS, repeatExtrasHtml, showRepeatExtras } from "@shared/repeat-edit";
 import { armed, hideModal, hooks, M, modalOpen, S, type View } from "./main-state";
+import { loadOtp, openOtpAdd } from "./otp";
 import {
   focusSettingsSearch, openSettings, pct, recordKey, renderAboutRows, renderSettings, settingsOnChange, settingsOnSync, showUpdateNotes, startUpdate, stopRecording, TOO_OLD,
 } from "./settings";
@@ -138,6 +139,11 @@ function renderAll() {
   renderReminders();
   renderNotes();
   renderTrash();
+  void loadOtp();
+  // 多选的：删掉了的不再算，重画后标回来
+  [...pickR].forEach((id) => S.reminders.some((x) => x.id === id) || pickR.delete(id));
+  [...pickN].forEach((id) => S.notes.some((x) => x.id === id) || pickN.delete(id));
+  paintPicks();
 }
 
 // ---------- 时间怎么写（U13：今天写「14:00」，这周写「周三 15:00」，更远写「11 月 12 日」，跨年才写年份） ----------
@@ -252,31 +258,37 @@ function renderCounts() {
 /** 抽屉里正在改的那条，列表里标出来 */
 let editingRid = 0;
 
+/** 多选（需求-1.x 第 47.2 节）：选中的待办、笔记；anchor 是上次点的那条（Shift 点从它选到这条） */
+const pickR = new Set<number>();
+const pickN = new Set<number>();
+let anchorR = 0;
+let anchorN = 0;
+
 /** 笔记正文里的图片（附件的文件名） */
 const noteImages = (body: string) => [...body.matchAll(/!\[[^\]]*\]\(att:([\w.-]+)\)/g)].map((x) => x[1]);
 
-/** 图片放进提醒关联的笔记（需求-1.x 第 42.6 节）：没有关联笔记就新建一条（标题同提醒）关联上 */
+/** 图片挂在待办自己身上（需求-1.x 第 47.1 节）：同一张不重复存 */
 async function addPicsToReminder(r: Reminder, pics: Pic[]) {
-  let n = linkedNote(r) ?? (await api.saveNote(newNote({ title: r.title, tag: picCat(S.settings), reminder_id: r.id })));
-  const md: string[] = [];
-  for (const p of pics) md.push(`![](att:${await api.saveAttachment(p.bytes, p.mime, n.uid, p.name)})`);
-  n = (await api.getNote(n.id)) ?? n;
-  await api.saveNote({ ...n, body: [n.body.trim(), md.join("\n")].filter(Boolean).join("\n\n") });
+  for (const p of pics) await api.addReminderPic(p.bytes, p.mime, r.uid, p.name);
 }
 
-/** 和提醒有关的笔记：笔记里的待办设的提醒是那篇笔记，或者关联了这条提醒的笔记（需求-1.x 第 42.2 节） */
+/** 这条待办的图片（附件的文件名） */
+const remPics = (r: Reminder) => r.pics ?? [];
+
+/** 以前关联的笔记（需求-1.x 第 42.2 节；第 47.1 节以后不再新建关联，旧的照旧显示）：笔记里的待办设的提醒是那篇笔记，或者关联了这条提醒的笔记 */
 const linkedNote = (r: Reminder) => S.notes.find((n) => (r.note_uid ? n.uid === r.note_uid : n.reminder_id === r.id));
 
-/** 一行提醒：圆形完成勾、标题和补充说明、小图标、分类、时间；鼠标停上去时间换成改、推迟、删除 */
+/** 一行待办：圆形完成勾、标题和补充说明、小图标、分类、时间；鼠标停上去时间换成改、推迟、删除 */
 function remRow(r: Reminder, o: { done?: boolean; loose?: boolean } = {}) {
   const running = !o.done && isRunning(r);
   const late = !o.done && !running && isLate(r);
   const rec = isRecurring(r.repeat);
   const note = linkedNote(r);
-  const pics = note ? noteImages(note.body).length : 0;
+  const pics = remPics(r).length;
   const ico = (n: IconName, tip: string) => `<span class="ico" title="${esc(tip)}">${I(n)}</span>`;
   const icons = [
-    note ? ico(pics ? "image" : "notebook-pen", r.note_uid ? T.fromNote(note.title) : pics ? T.withPics(note.title, pics) : T.withNote(note.title)) : "",
+    pics ? `<span class="ico picn num" title="${esc(T.picsN(pics))}">${I("image")}${pics}</span>` : "",
+    note ? ico("notebook-pen", r.note_uid ? T.fromNote(note.title) : T.withNote(note.title)) : "",
     !o.done && !running && r.snoozed_until ? ico("alarm-clock", T.snoozed(r.snooze_count)) : "",
     rec ? ico("repeat", repeatLabel(r.repeat, r.due_at)) : "",
     r.only_on.length ? ico("monitor", onlyOnLabel(r.only_on)) : "",
@@ -348,10 +360,8 @@ function renderToday() {
     .map((x) => remRow(x.r, { done: x.done }))
     .join("");
   const tmDate = addDays(now, 1);
-  // 「全部」里不显示的提醒附图，这里也不显示
-  const hide = hiddenCat();
-  const recent = S.notes.filter((n) => !hide || n.tag !== hide).slice(0, 3);
-  // 待办：放几件，多的去提醒页看
+  const recent = S.notes.slice(0, 3);
+  // 没定时间的：放几件，多的去待办页看
   const UNDATED_MAX = 5;
   const undatedGrp = undated.length
     ? grp(
@@ -555,6 +565,45 @@ async function checklistAct(id: ChecklistId) {
 
 const cap = $<HTMLTextAreaElement>("#cap");
 
+/** 随手记里粘的截图（需求-1.x 第 47.2 节）：和快捷框一样最多 4 张，同一张不重复；记下来时跟着这句话挂在待办上（只记成笔记的放进笔记） */
+const CAP_PICS = 4;
+const capPics: { pic: Pic; url: string }[] = [];
+function renderCapPics() {
+  const box = $("#cap-pics");
+  box.hidden = !capPics.length;
+  box.innerHTML = capPics.map((p, i) => `<span class="dpic"><img src="${p.url}" alt=""><button type="button" data-cpdel="${i}" title="${T.del}" aria-label="${T.del}">${I("x")}</button></span>`).join("") + (capPics.length ? `<span class="fhelp">${T.capPicHint}</span>` : "");
+}
+function clearCapPics() {
+  capPics.splice(0).forEach((p) => URL.revokeObjectURL(p.url));
+  renderCapPics();
+}
+async function addCapPics(files: File[]) {
+  for (const f of files.filter((x) => x.type.startsWith("image/"))) {
+    if (capPics.length >= CAP_PICS) return say(T.capPicFull(CAP_PICS));
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    if (capPics.some((p) => picKey(p.pic.bytes) === picKey(bytes))) {
+      say(T.d.picSame);
+      continue;
+    }
+    capPics.push({ pic: { bytes, mime: f.type, name: f.name || T.d.picName }, url: URL.createObjectURL(f) });
+  }
+  renderCapPics();
+}
+// 剪贴板里有文字时照常粘文字（Word、网页复制的文字常常还带着一张图片版）
+cap.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files ?? [])];
+  if (!files.some((f) => f.type.startsWith("image/")) || e.clipboardData?.getData("text/plain").trim()) return;
+  e.preventDefault();
+  void addCapPics(files);
+});
+$("#cap-pics").addEventListener("click", (e) => {
+  const d = (e.target as HTMLElement).closest<HTMLElement>("[data-cpdel]");
+  if (!d) return;
+  const [p] = capPics.splice(Number(d.dataset.cpdel), 1);
+  if (p) URL.revokeObjectURL(p.url);
+  renderCapPics();
+});
+
 /** 输入框跟着内容变高（最多 6 行） */
 function fitCap() {
   cap.style.height = "auto";
@@ -577,6 +626,8 @@ function startParse(text: string) {
 
 async function runParse() {
   const text = cap.value.trim();
+  // 只粘了图、没写字：直接存成一条笔记（和快捷框一样）
+  if (!text && capPics.length) return saveNow();
   if (!text) return cap.focus();
   if (S.parsing) return;
   S.parsing = true;
@@ -592,7 +643,12 @@ async function runParse() {
 async function saveNow() {
   if (S.parsed) return saveParsedItems();
   const text = cap.value.trim();
-  if (!text || S.parsing) return;
+  if (S.parsing) return;
+  if (!text && capPics.length) {
+    S.parsed = { items: [], source: "local" };
+    return saveParsedItems();
+  }
+  if (!text) return;
   S.parsing = true;
   try {
     S.parsed = await smartParse(text, !!S.settings?.ai_key, undefined, S.devices);
@@ -638,18 +694,20 @@ function parsedRow(it: ParsedItem, i: number, hasRem: boolean) {
 
 async function saveParsedItems(btn?: HTMLButtonElement) {
   const items = S.parsed?.items ?? [];
-  if (!items.length) return;
+  if (!items.length && !capPics.length) return;
   const rem = items.filter((x) => x.type === "reminder").length;
   try {
     if (btn) btn.disabled = true;
-    await saveParsed(items);
+    const saved = await saveParsed(items);
+    if (capPics.length) await attachPics(saved, cap.value.trim() || T.d.picName, capPics.map((p) => p.pic));
+    clearCapPics();
     for (const id of S.inboxParsing) await api.inboxDone(id).catch(() => {});
     S.inboxParsing = [];
     S.parsed = null;
     cap.value = "";
     fitCap();
     renderParse();
-    say(T.savedItems(rem, items.length - rem));
+    say(T.savedItems(rem, Math.max(items.length - rem, rem ? 0 : 1)));
   } catch (err) {
     if (btn) btn.disabled = false;
     say(T.notSaved(errText(err)));
@@ -717,7 +775,7 @@ $("#manual").onclick = () => {
   });
 };
 // 在「待办」那一栏点：新建的就是待办（「什么时候」空着）
-$("#new-rem").onclick = () => openEditor(newReminder({ tag: S.rTag, ...(S.rMode === "undated" ? { due_at: NO_DATE } : {}) }));
+$("#new-rem").onclick = () => openEditor(newReminder({ tag: S.rTag }));
 
 // ---------- 改提醒、新建提醒：从右边滑出的抽屉 ----------
 
@@ -767,7 +825,7 @@ function repeatBoxHtml(rp: Repeat, due: string) {
   return `<select class="field" id="ed-kind" aria-label="${T.d.repeat}">${REPEAT_KINDS.map(([k, l]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${l}</option>`).join("")}</select>
     ${repeatExtrasHtml(rp, kind, dueDate, "inline-row")}
     <div class="rowf" id="ed-week" ${kind === "weekly" ? "" : "hidden"}>${WEEK.map((w, i) => `<button type="button" class="chipsel" data-wd="${i + 1}" aria-pressed="${days.includes(i + 1)}">${T.d.weekday(w)}</button>`).join("")}</div>
-    <div class="inline-row" id="ed-month" ${kind === "monthly" ? "" : "hidden"}>${T.d.monthly(`<input class="field" type="number" min="1" max="31" id="ed-monthday" value="${rp.monthday || dueDate.getDate()}">`)}</div>
+    <div id="ed-month" ${kind === "monthly" ? "" : "hidden"}>${monthGridHtml(pickedMonthdays(rp, dueDate), "ed-mgrid", T.d.monthTip)}</div>
     <div class="inline-row" id="ed-int" ${kind === "interval" ? "" : "hidden"}>${T.d.interval(`<input class="field" type="number" min="1" max="365" id="ed-every" value="${rp.every || 2}">`)}</div>`;
 }
 
@@ -776,10 +834,14 @@ function readRepeat(box: HTMLElement): Repeat | null {
   const k = $<HTMLSelectElement>("#ed-kind", box).value as RepeatKind;
   const days = $$("#ed-week [data-wd]", box).filter((c) => c.getAttribute("aria-pressed") === "true").map((c) => Number(c.dataset.wd));
   if (k === "weekly" && !days.length) return null;
+  // 每月几号能选好几天（需求-1.x 第 47.4 节）：只选了最后一天的存成 month_last
+  const md = k === "monthly" ? readMonthly(box) : null;
+  if (k === "monthly" && !md) return null;
   return {
-    kind: k,
+    kind: md?.kind ?? k,
     days: k === "weekly" ? days : [],
-    monthday: k === "monthly" ? Math.min(31, Math.max(1, Number($<HTMLInputElement>("#ed-monthday", box).value) || 1)) : 0,
+    monthday: md?.monthday ?? 0,
+    monthdays: md?.monthdays ?? [],
     every: k === "interval" ? Math.max(1, Number($<HTMLInputElement>("#ed-every", box).value) || 1) : 0,
     month: 0,
     nth: 0,
@@ -887,7 +949,9 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder) => void; afterSave?:
   const parts = splitSubs(r.detail);
   /** 这次要加的图片（存好提醒后放进关联的笔记）；关联笔记里已经有的只显示 */
   const dpics: { pic: Pic; url: string }[] = [];
-  const hadPics = note ? noteImages(note.body) : [];
+  const hadPics = remPics(r);
+  /** 点了 × 的已有图片：存的时候去掉 */
+  const dropPics: string[] = [];
   $$(".it.sel").forEach((x) => x.classList.remove("sel"));
   editingRid = r.id;
   $$(`.it[data-rid="${r.id}"]`).forEach((x) => x.classList.add("sel"));
@@ -904,7 +968,7 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder) => void; afterSave?:
       <div class="repbox" id="ed-repbox" hidden>${repeatBoxHtml(r.repeat, due)}</div>
       <label class="fl"><span>${T.d.detail}</span><textarea class="field" id="ed-detail" rows="2" placeholder="${T.d.detailPh}">${esc(parts.text)}</textarea></label>
       <div class="fl"><span>${T.d.subs}<em class="subn num" id="ed-subn"></em></span><div class="subs" id="ed-subs">${parts.subs.map(subRow).join("")}</div><input class="field subadd" id="ed-subadd" placeholder="${T.d.subAddPh}" autocomplete="off"></div>
-      ${o.draft ? "" : `<div class="fl"><span>${T.d.pics}</span><div class="dpics" id="ed-pics">${hadPics.map((f) => `<img src="${attachmentSrc(f)}" alt="" data-open-note="${note?.id ?? 0}" title="${T.d.picInNote}">`).join("")}</div><div class="rowf"><button type="button" class="chipsel" id="ed-addpic">${I("image")}${T.d.addPic}</button><span class="fhelp">${T.d.picHint}</span></div><input type="file" id="ed-picfile" accept="image/*" multiple hidden></div>`}
+      ${o.draft ? "" : `<div class="fl"><span>${T.d.pics}</span><div class="dpics" id="ed-pics">${hadPics.map((f) => `<span class="dpic"><img src="${attachmentSrc(f)}" alt="" data-att="${esc(f)}"><button type="button" data-haddel="${esc(f)}" title="${T.del}" aria-label="${T.del}">${I("x")}</button></span>`).join("")}</div><div class="rowf"><button type="button" class="chipsel" id="ed-addpic">${I("image")}${T.d.addPic}</button><span class="fhelp">${T.d.picHint}</span></div><input type="file" id="ed-picfile" accept="image/*" multiple hidden></div>`}
       <div class="fl"><span>${T.d.cat}</span><div class="rowf" id="ed-tags">${catChips(tagList(), r.tag)}${newCatButton("chipsel")}</div></div>
       <div class="swrow"><div>${T.urgent}<small>${T.d.urgentSub}</small></div><button type="button" class="tog" role="switch" id="ed-urgent" aria-checked="${r.urgent}" aria-label="${T.urgent}"></button></div>
       ${devs ? `<div class="fl"><span>${T.d.where}</span><div class="rowf" id="ed-devs"><button type="button" class="chipsel" data-dev="" aria-pressed="${!r.only_on.length}">${T.d.everyPc}</button>${S.devices.map((d) => `<button type="button" class="chipsel" data-dev="${esc(d.uid)}" aria-pressed="${r.only_on.includes(d.uid)}">${esc(d.name)}${d.me ? T.d.thisPc : ""}</button>`).join("")}</div></div>` : ""}
@@ -938,6 +1002,7 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder) => void; afterSave?:
       showRepeatExtras(repBox, k);
       repLabel();
     };
+    bindMonthGrid(repBox, () => parseDT(due) ?? new Date(), repLabel);
   };
   bindKind();
   showWhen();
@@ -1045,6 +1110,14 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder) => void; afterSave?:
       return;
     }
     if (el.closest("#ed-addpic")) return drawer.querySelector<HTMLInputElement>("#ed-picfile")?.click();
+    const hd = el.closest<HTMLElement>("[data-haddel]");
+    if (hd) {
+      dropPics.push(hd.dataset.haddel!);
+      hd.closest(".dpic")?.remove();
+      return;
+    }
+    const big = el.closest<HTMLElement>("#ed-pics img[data-att]");
+    if (big) return lightboxFrom(big, say);
     const pd = el.closest<HTMLElement>("[data-picdel]");
     if (pd) {
       // 删掉的位置留空，不打乱后面的序号
@@ -1108,6 +1181,7 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder) => void; afterSave?:
       const saved = await api.saveReminder(out);
       const keep = dpics.filter((p) => p.pic.bytes.length).map((p) => p.pic);
       if (keep.length) await addPicsToReminder(saved, keep);
+      for (const f of dropPics) await api.dropReminderPic(f);
       dpics.forEach((p) => p.url && URL.revokeObjectURL(p.url));
       hideDrawer();
       o.afterSave?.(saved);
@@ -1146,6 +1220,110 @@ function openNoteDraft(it: Extract<ParsedItem, { type: "note" }>, done: (n: Extr
   drawerClose = hideDrawer;
 }
 
+// ---------- 点一行先看详情（需求-1.x 第 47.2 节）：子项能直接勾，图片点了看大图；编辑、双击、行上的笔才进编辑 ----------
+
+function openViewer(r: Reminder) {
+  const parts = splitSubs(r.detail);
+  const undated = isUndated(r);
+  const pics = remPics(r);
+  const note = linkedNote(r);
+  const rec = isRecurring(r.repeat);
+  const t = r.tag ? tagList().find((x) => x.id === r.tag) : null;
+  const meta = [
+    `<div>${I(undated ? "circle-dashed" : "clock")}<span>${esc(undated ? T.v.undated : r.done ? doneTime(r) : fullWhen(fireAt(r)))}</span></div>`,
+    rec ? `<div>${I("repeat")}<span>${esc(repeatLabel(r.repeat, r.due_at))}</span></div>` : "",
+    `<div>${I("tag")}${t ? `<span class="tag" style="${tagColor(t.color)}">${esc(t.name)}</span>` : `<span>${T.v.noCat}</span>`}</div>`,
+    r.only_on.length ? `<div>${I("monitor")}<span>${esc(onlyOnLabel(r.only_on))}</span></div>` : "",
+    r.done && r.used_sec ? `<div>${I("timer")}<span>${esc(T.used(durText(r.used_sec)))}</span></div>` : "",
+  ].join("");
+  const doneN = parts.subs.filter((s) => s.done).length;
+  const subs = parts.subs.length
+    ? `<div class="vs">${I("list-checks")}${T.v.subs(doneN, parts.subs.length)}</div>${parts.subs.map((s, i) => `<button type="button" class="vsub${s.done ? " on" : ""}" data-vsub="${i}"><span class="bx">${I("check")}</span><span>${esc(s.text)}</span></button>`).join("")}`
+    : "";
+  const picsHtml = pics.length ? `<div class="vs">${I("image")}${T.v.pics(pics.length)}</div><div class="vpics">${pics.map((f) => `<img src="${attachmentSrc(f)}" alt="" data-att="${esc(f)}">`).join("")}</div>` : "";
+  $$(".it.sel").forEach((x) => x.classList.remove("sel"));
+  editingRid = r.id;
+  $$(`.it[data-rid="${r.id}"]`).forEach((x) => x.classList.add("sel"));
+  showDrawer(`
+    <div class="dh"><b>${undated ? T.v.titleUndated : T.v.title}</b><button type="button" class="btn sm" id="vw-edit">${I("pencil")}${T.v.edit}</button><button type="button" class="btn sm ghost icon" data-dclose title="${T.close}" aria-label="${T.close}">${I("x")}</button></div>
+    <div class="db view">
+      <div class="vt"><button type="button" class="task${r.urgent && !r.done ? " urg" : ""}${r.done ? " on" : ""}" id="vw-chk" aria-label="${r.done ? T.undoDone : T.markDone}">${I("check")}</button><span>${esc(r.title)}</span></div>
+      <div class="vm">${meta}</div>
+      ${parts.text.trim() ? `<div class="vs">${I("text")}${T.v.detail}</div><div class="vnote">${inline(parts.text.trim())}</div>` : ""}
+      ${subs}${picsHtml}
+      ${note && !pics.length ? `<button type="button" class="field linkn" data-open-note="${note.id}">${I("notebook-pen", "s16")}<span>${T.v.oldNote}：${esc(note.title || T.blankNote)}</span></button>` : ""}
+    </div>
+    <div class="df"><button type="button" class="btn ghost danger icon" id="vw-del" title="${T.del}" aria-label="${T.del}">${I("trash-2")}</button>${r.note_uid ? "" : `<button type="button" class="btn ghost" id="vw-tonote" title="${T.d.toNoteTip}">${I("notebook-pen")}${T.d.toNote}</button>`}<span class="sp"></span>${
+      r.done ? "" : `${isRunning(r) ? "" : `<button type="button" class="btn go" id="vw-start">${I("play")}${T.v.start}</button>`}<button type="button" class="btn pri" id="vw-done">${I("check")}${T.v.done}</button>`
+    }</div>`);
+  drawer.onclick = async (e) => {
+    const el = e.target as HTMLElement;
+    if (el.closest("[data-dclose]")) return hideDrawer();
+    const img = el.closest<HTMLElement>("img[data-att]");
+    if (img) return lightboxFrom(img, say);
+    const on = el.closest<HTMLElement>("[data-open-note]");
+    if (on) {
+      hideDrawer();
+      return openNote(Number(on.dataset.openNote));
+    }
+    if (el.closest("#vw-edit")) return openEditor(structuredClone(r));
+    const sb = el.closest<HTMLElement>("[data-vsub]");
+    if (sb) {
+      const subs = parts.subs.map((s, i) => (i === Number(sb.dataset.vsub) ? { ...s, done: !s.done } : s));
+      const saved = await api.saveReminder({ ...r, detail: joinSubs(parts.text, subs) }).catch((err) => void say(errText(err)));
+      if (saved) openViewer(saved);
+      return;
+    }
+    if (el.closest("#vw-chk, #vw-done")) {
+      hideDrawer();
+      return r.done ? void api.reminderAction(r.id, "undo").catch((err) => say(errText(err))) : completeMany([r.id]);
+    }
+    if (el.closest("#vw-start")) {
+      hideDrawer();
+      return startTodo(r);
+    }
+    if (el.closest("#vw-tonote")) {
+      hideDrawer();
+      return reminderToNote(r, r.title, r.detail);
+    }
+    if (el.closest("#vw-del")) {
+      hideDrawer();
+      return deleteReminder(r.id);
+    }
+  };
+  drawer.onsubmit = (e) => e.preventDefault();
+  drawerClose = hideDrawer;
+}
+
+/** 开始做：同时只算一条，已经有一条在做的先问一句（和提醒卡片上一样，需求-1.x 第 45.2 节） */
+async function startTodo(r: Reminder) {
+  const go = async () => {
+    const saved = await api.reminderAction(r.id, "start").catch((err) => void say(errText(err)));
+    if (saved) say(T.v.started(r.title));
+  };
+  const other = S.reminders.find((x) => isRunning(x) && x.id !== r.id);
+  if (!other) return go();
+  confirmBox(T.v.start, T.v.swapAsk(other.title, durText(runMs(other) / 1000)), T.v.swapGo, async () => {
+    await api.reminderAction(other.id, "drop").catch((err) => say(errText(err)));
+    await go();
+  });
+}
+
+/** 完成几条（右键、多选、详情里）：一条的能撤销；周期的排到下一次 */
+async function completeMany(ids: number[]) {
+  const list = ids.map((id) => S.reminders.find((x) => x.id === id)).filter((r): r is Reminder => !!r && !r.done);
+  const done: Reminder[] = [];
+  for (const r of list) {
+    const saved = await api.reminderAction(r.id, "done").catch((err) => void say(errText(err)));
+    if (saved) done.push(saved);
+  }
+  if (!done.length) return;
+  if (done.length > 1) return say(T.m.doneMany(done.length), () => Promise.all(done.filter((x) => !isRecurring(x.repeat)).map((x) => api.reminderAction(x.id, "undo"))));
+  const one = done[0];
+  if (isRecurring(one.repeat)) say(T.doneCycle(fullWhen(one.due_at)));
+  else say(T.done(mascotOn()), () => api.reminderAction(one.id, "undo"));
+}
+
 // ---------- 一行提醒上的动作：完成、推迟、删除（删除能撤销） ----------
 
 /** 提醒转成笔记（需求-1.x 第 42.2 节）：标题、备注（子项照样是 `- [ ]`）变成一篇笔记，提醒进回收站。
@@ -1154,9 +1332,9 @@ async function reminderToNote(r: Reminder, title: string, body: string) {
   const name = r.tag ? tagList().find((t) => t.id === r.tag)?.name : "";
   const cat = name ? noteCatList().find((c) => c.name === name)?.id ?? null : null;
   try {
-    const n = await api.saveNote(newNote({ title, body, tag: cat }));
-    await api.deleteReminder(r.id);
-    say(T.toNoteDone, () => api.trashAction("reminder", r.id, "restore"));
+    // 图片跟着进笔记（需求-1.x 第 47.1 节，后台做）；撤销把它们搬回来
+    const n = await api.reminderToNote(r.id, title, body, cat);
+    say(T.toNoteDone, () => api.undoConvert(true, r.id, n.id));
     openNote(n.id);
   } catch (err) {
     say(errText(err));
@@ -1255,6 +1433,258 @@ document.addEventListener("mousedown", (e) => {
   if (!menu.hidden && !menu.contains(e.target as Node)) closeMenu();
 });
 
+// ---------- 右键菜单、多选（需求-1.x 第 47.2 节） ----------
+
+
+/** 菜单弹在鼠标那里 */
+function placeAt(x: number, y: number) {
+  menu.hidden = false;
+  const w = menu.offsetWidth;
+  const h = menu.offsetHeight;
+  menu.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`;
+}
+const mi = (act: string, ic: IconName, label: string, o: { del?: boolean; off?: boolean; tip?: string } = {}) =>
+  `<button class="mi${o.del ? " danger" : ""}" data-m="${act}"${o.off ? " disabled" : ""}>${I(ic)}${esc(label)}${o.tip ? `<span class="mut">${esc(o.tip)}</span>` : ""}</button>`;
+const MSEP = `<div class="msep"></div>`;
+
+/** Ctrl 点一条条选，Shift 点从上次点的那条选到这条（照列表里现在的顺序） */
+function pickRange(set: Set<number>, id: number, anchor: number, order: number[], shift: boolean) {
+  const a = order.indexOf(anchor);
+  const b = order.indexOf(id);
+  if (shift && a >= 0 && b >= 0) order.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => set.add(x));
+  else if (set.has(id)) set.delete(id);
+  else set.add(id);
+}
+
+/** 选中的标出来；顶上换成一条工具栏 */
+function paintPicks() {
+  $$<HTMLElement>("#rem-groups [data-rid], #today-list [data-rid]").forEach((x) => x.classList.toggle("pick", pickR.has(Number(x.dataset.rid))));
+  $$<HTMLElement>("#nb-items [data-nid]").forEach((x) => x.classList.toggle("pick", pickN.has(Number(x.dataset.nid))));
+  const rs = $("#rem-sel");
+  rs.hidden = !pickR.size;
+  rs.closest(".pg")!.classList.toggle("picking", !!pickR.size);
+  if (pickR.size) {
+    const allDone = [...pickR].every((id) => S.reminders.find((x) => x.id === id)?.done);
+    rs.innerHTML = `<b>${T.m.selN(pickR.size)}</b><span class="sub">${T.m.selTip}</span><span class="sp"></span>${allDone ? "" : `<button class="btn" data-bulk="done">${I("check")}${T.m.done}</button>`}<button class="btn" data-bulk="cat">${I("tag")}${T.m.cat}${I("chevron-down")}</button><button class="btn danger" data-bulk="del">${I("trash-2")}${T.m.del}</button><button class="btn ghost" data-bulk="clear">${T.m.cancel}</button>`;
+  }
+  const ns = $("#nb-sel");
+  ns.hidden = !pickN.size;
+  ns.closest(".pg")!.classList.toggle("picking", !!pickN.size);
+  if (pickN.size) ns.innerHTML = `<b>${T.m.selNotes(pickN.size)}</b><span class="sub">${T.m.selTipNotes}</span><span class="sp"></span><button class="btn" data-bulk="move">${I("folder-input")}${T.m.move}${I("chevron-down")}</button><button class="btn danger" data-bulk="ndel">${I("trash-2")}${T.m.del}</button><button class="btn ghost" data-bulk="nclear">${T.m.cancel}</button>`;
+}
+function clearPicks() {
+  if (!pickR.size && !pickN.size) return false;
+  pickR.clear();
+  pickN.clear();
+  paintPicks();
+  return true;
+}
+
+/** 列表里待办的顺序（Shift 点选一段用） */
+const remOrder = () => $$<HTMLElement>("#rem-groups [data-rid], #today-list [data-rid]").map((x) => Number(x.dataset.rid));
+const noteOrder = () => $$<HTMLElement>("#nb-items [data-nid]").map((x) => Number(x.dataset.nid));
+
+/** 换分类的那一列（右键、工具栏共用） */
+const catItems = (prefix: string) => tagList().map((t) => `<button class="mi" data-m="${prefix}:${esc(t.id)}"><span class="sq" style="${tagColor(t.color)}"></span>${esc(t.name)}</button>`).join("") + MSEP + mi(`${prefix}:`, "circle-off", T.m.noCatPick);
+const folderItems = (prefix: string) =>
+  noteCatList().map((c) => `<button class="mi" data-m="${prefix}:${esc(c.id)}" style="--d:${noteCatDepth(c.id)}"><span class="sq" style="${tagColor(c.color)}"></span>${esc(c.name)}</button>`).join("") + MSEP + mi(`${prefix}:`, "inbox", T.nfNone);
+
+async function setCats(ids: number[], tag: string | null) {
+  for (const id of ids) {
+    const r = S.reminders.find((x) => x.id === id);
+    if (r && (r.tag ?? null) !== tag) await api.saveReminder({ ...r, tag: tag as Tag | null }).catch((err) => say(errText(err)));
+  }
+  const name = tag ? (tagList().find((t) => t.id === tag)?.name ?? "") : T.m.noCatPick;
+  say(ids.length > 1 ? T.m.catMany(ids.length, name) : T.m.catMany(1, name));
+}
+
+async function deleteMany(ids: number[]) {
+  if (ids.length === 1) return deleteReminder(ids[0]);
+  for (const id of ids) await api.deleteReminder(id).catch((err) => say(errText(err)));
+  say(T.m.delMany(ids.length), () => Promise.all(ids.map((id) => api.trashAction("reminder", id, "restore"))));
+}
+
+async function moveNotes(ids: number[], to: string | null) {
+  for (const id of ids) await api.setNoteTag(id, to).catch((err) => say(errText(err)));
+  const where = to ? noteCatPath(to) : T.nfNone;
+  if (ids.length === 1) say(T.nfMoved(S.notes.find((n) => n.id === ids[0])?.title || T.blankNote, where));
+  else say(T.m.movedMany(ids.length, where));
+}
+
+async function deleteNotes(ids: number[]) {
+  if (ids.some((id) => id === edNote?.id)) dropEdit();
+  for (const id of ids) await api.deleteNote(id).catch((err) => say(errText(err)));
+  say(ids.length > 1 ? T.m.delNotesMany(ids.length) : T.deletedToTrash, () => Promise.all(ids.map((id) => api.trashAction("note", id, "restore"))));
+}
+
+/** 菜单里点了哪一项：待办、笔记的右键和工具栏的下拉都走这里 */
+async function menuPick(act: string, ids: number[]) {
+  closeMenu();
+  const r = ids.length === 1 ? S.reminders.find((x) => x.id === ids[0]) : undefined;
+  const n = ids.length === 1 ? S.notes.find((x) => x.id === ids[0]) : undefined;
+  const [k, arg = ""] = act.split(/:(.*)/s);
+  if (k === "done") return r?.done ? void api.reminderAction(r.id, "undo").catch((err) => say(errText(err))) : completeMany(ids);
+  if (k === "start" && r) return startTodo(r);
+  if (k === "edit" && r) return openEditor(structuredClone(r));
+  if (k === "tonote" && r) return reminderToNote(r, r.title, r.detail);
+  if (k === "del") return deleteMany(ids);
+  if (k === "cat") return setCats(ids, arg || null);
+  if (k === "pin" && n) {
+    await api.pinNote(n.id, !n.pinned_at).catch((err) => say(errText(err)));
+    return say(n.pinned_at ? T.unpinned : T.pinnedNow);
+  }
+  if (k === "totodo" && n) return noteToTodo(n);
+  if (k === "win" && n) return openNoteWindow(n.id);
+  if (k === "move") return moveNotes(ids, arg || null);
+  if (k === "ndel") return deleteNotes(ids);
+}
+
+/** 右键一条待办；在选中的几条上右键是这几条一起 */
+function remMenu(e: MouseEvent, r: Reminder) {
+  const many = pickR.size > 1 && pickR.has(r.id);
+  if (!many) clearPicks();
+  const ids = many ? [...pickR] : [r.id];
+  if (many) {
+    const allDone = ids.every((id) => S.reminders.find((x) => x.id === id)?.done);
+    menu.innerHTML = (allDone ? "" : mi("done", "check", T.m.doneN(ids.length))) + mi("catmenu", "tag", T.m.cat) + MSEP + mi("del", "trash-2", T.m.delN(ids.length), { del: true });
+  } else {
+    const undated = isUndated(r);
+    menu.innerHTML =
+      mi("done", "check", r.done ? T.m.undo : T.m.done) +
+      mi("start", "play", T.m.start, { off: r.done || isRunning(r) }) +
+      mi("snooze", "alarm-clock", T.m.snooze, { off: undated || r.done, tip: undated ? T.m.noDate : "" }) +
+      mi("edit", "pencil", T.m.edit) +
+      MSEP +
+      mi("catmenu", "tag", T.m.cat) +
+      (r.note_uid ? "" : mi("tonote", "notebook-pen", T.m.toNote)) +
+      MSEP +
+      mi("del", "trash-2", T.m.del, { del: true });
+  }
+  placeAt(e.clientX, e.clientY);
+  menu.onclick = (ev) => {
+    const m = (ev.target as HTMLElement).closest<HTMLElement>("[data-m]");
+    if (!m || (m as HTMLButtonElement).disabled) return;
+    const act = m.dataset.m!;
+    // 换分类、推迟：菜单里换成下一层，还在原来的位置
+    if (act === "catmenu") {
+      menu.innerHTML = catItems("cat");
+      return placeAt(e.clientX, e.clientY);
+    }
+    if (act === "snooze") {
+      const at = document.createElement("span");
+      at.style.cssText = `position:fixed;left:${e.clientX}px;top:${e.clientY}px`;
+      document.body.appendChild(at);
+      snoozeMenu(at, r.id);
+      return at.remove();
+    }
+    void menuPick(act, ids).then(() => {
+      if (many) clearPicks();
+    });
+  };
+}
+
+/** 右键一篇笔记；在选中的几篇上右键是这几篇一起（只能移到文件夹、删除） */
+function noteCtxMenu(e: MouseEvent, n: Note) {
+  const many = pickN.size > 1 && pickN.has(n.id);
+  if (!many) clearPicks();
+  const ids = many ? [...pickN] : [n.id];
+  menu.innerHTML = many
+    ? mi("movemenu", "folder-input", T.m.move) + MSEP + mi("ndel", "trash-2", T.m.delNotesN(ids.length), { del: true })
+    : mi("pin", n.pinned_at ? "pin-off" : "pin", n.pinned_at ? T.m.unpin : T.m.pin) +
+      mi("totodo", "list-todo", T.m.toTodo) +
+      mi("movemenu", "folder-input", T.m.move) +
+      mi("win", "app-window", T.m.window) +
+      MSEP +
+      mi("ndel", "trash-2", T.m.del, { del: true });
+  placeAt(e.clientX, e.clientY);
+  menu.onclick = (ev) => {
+    const m = (ev.target as HTMLElement).closest<HTMLElement>("[data-m]");
+    if (!m) return;
+    if (m.dataset.m === "movemenu") {
+      menu.innerHTML = folderItems("move");
+      return placeAt(e.clientX, e.clientY);
+    }
+    void menuPick(m.dataset.m!, ids).then(() => {
+      if (many) clearPicks();
+    });
+  };
+}
+
+document.addEventListener("contextmenu", (e) => {
+  const el = e.target as HTMLElement;
+  if (el.closest("input, textarea, .cm-editor, #drawer")) return;
+  const row = el.closest<HTMLElement>("#rem-groups [data-rid], #today-list [data-rid]");
+  const r = row ? S.reminders.find((x) => x.id === Number(row.dataset.rid)) : undefined;
+  if (r) {
+    e.preventDefault();
+    return remMenu(e, r);
+  }
+  const nb = el.closest<HTMLElement>("#nb-items [data-nid]");
+  const n = nb ? S.notes.find((x) => x.id === Number(nb.dataset.nid)) : undefined;
+  if (n) {
+    e.preventDefault();
+    noteCtxMenu(e, n);
+  }
+});
+
+// 顶上的工具栏
+$("#rem-sel").addEventListener("click", (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>("[data-bulk]");
+  if (!b) return;
+  const ids = [...pickR];
+  const k = b.dataset.bulk;
+  if (k === "clear") return void clearPicks();
+  if (k === "cat") {
+    menu.innerHTML = catItems("cat");
+    placeMenu(b);
+    menu.onclick = (ev) => {
+      const m = (ev.target as HTMLElement).closest<HTMLElement>("[data-m]");
+      if (m) void menuPick(m.dataset.m!, ids).then(clearPicks);
+    };
+    return;
+  }
+  void menuPick(k === "done" ? "done" : "del", ids).then(clearPicks);
+});
+$("#nb-sel").addEventListener("click", (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>("[data-bulk]");
+  if (!b) return;
+  const ids = [...pickN];
+  if (b.dataset.bulk === "nclear") return void clearPicks();
+  if (b.dataset.bulk === "move") {
+    menu.innerHTML = folderItems("move");
+    placeMenu(b);
+    menu.onclick = (ev) => {
+      const m = (ev.target as HTMLElement).closest<HTMLElement>("[data-m]");
+      if (m) void menuPick(m.dataset.m!, ids).then(clearPicks);
+    };
+    return;
+  }
+  void menuPick("ndel", ids).then(clearPicks);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !modalOpen() && drawer.hidden && menu.hidden && clearPicks()) e.preventDefault();
+});
+
+/** 笔记转成待办（需求-1.x 第 47.1 节）：搬过去，标题、正文（补充说明）、图片跟着走，笔记进回收站，能撤销 */
+async function noteToTodo(n: Note) {
+  // 正在改这篇：先存好再搬
+  if (n.id === edNote?.id) {
+    if (pendingSave) await saveNote();
+    dropEdit();
+  }
+  const cur = S.notes.find((x) => x.id === n.id) ?? n;
+  // 笔记分类和待办分类不是一套：同名的就用（和「转成笔记」反过来一样）
+  const name = cur.tag ? noteCatDef(cur.tag)?.name : "";
+  const tag = name ? (tagList().find((t) => t.name === name)?.id ?? null) : null;
+  try {
+    const r = await api.noteToReminder(cur.id, tag);
+    say(T.m.toTodoDone(cur.title || T.blankNote), () => api.undoConvert(false, r.id, cur.id));
+  } catch (err) {
+    say(errText(err));
+  }
+}
+
 // 内容区里的点击：完成勾、一行上的按钮、点一行改提醒；图片、文件、链接、笔记里的表格
 $("#main").addEventListener("click", async (e) => {
   const el = e.target as HTMLElement;
@@ -1299,8 +1729,21 @@ $("#main").addEventListener("click", async (e) => {
     if (ract.dataset.ract === "snooze") return snoozeMenu(ract, r.id);
     if (ract.dataset.ract === "del") return void deleteReminder(r.id);
     if (ract.dataset.ract === "drop") return void api.reminderAction(r.id, "drop").then(() => say(T.dropped(r.title)), (err) => say(errText(err)));
+    if (ract.dataset.ract === "edit") return openEditor(structuredClone(r));
   }
-  if (r) return openEditor(structuredClone(r));
+  // Ctrl / Shift 点：多选（需求-1.x 第 47.2 节）
+  if (r && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+    pickR.size || pickN.clear();
+    pickRange(pickR, r.id, anchorR, remOrder(), e.shiftKey);
+    anchorR = r.id;
+    return paintPicks();
+  }
+  if (r) {
+    clearPicks();
+    anchorR = r.id;
+    // 双击直接改；单击先看详情
+    return e.detail >= 2 ? openEditor(structuredClone(r)) : openViewer(r);
+  }
   const on = el.closest<HTMLElement>("[data-open-note]");
   if (on) return openNote(Number(on.dataset.openNote));
   if (el.closest("[data-newnote]")) newNoteHere();
@@ -1309,7 +1752,32 @@ $("#main").addEventListener("click", async (e) => {
 
 // ---------- 提醒页 ----------
 
+/** 「没定时间」那一组收起着（这台电脑记着） */
+const UNDATED_SHUT = "undated_shut";
+
+/** 列表里认得的待办：新冒出来的（刚记的）闪一下、滚到看得见（需求-1.x 第 47.2 节）。第一次画时都算认得 */
+let knownR: Set<number> | null = null;
+let freshR: number[] = [];
+function takeFresh() {
+  const ids = S.reminders.filter((r) => !r.done).map((r) => r.id);
+  freshR = knownR ? ids.filter((id) => !knownR!.has(id)) : [];
+  knownR = new Set(ids);
+  // 新记了没定时间的：那一组收起着就打开
+  if (freshR.some((id) => isUndated(S.reminders.find((r) => r.id === id)!))) localStorage.removeItem(UNDATED_SHUT);
+}
+function flashNew() {
+  const rows = freshR.flatMap((id) => $$<HTMLElement>(`#rem-groups [data-rid="${id}"], #today-list [data-rid="${id}"]`));
+  rows.forEach((x) => {
+    x.classList.remove("flash");
+    void x.offsetWidth;
+    x.classList.add("flash");
+  });
+  // 正看着的那一页里滚到第一条新的
+  rows.find((x) => x.offsetParent)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
 function renderReminders() {
+  takeFresh();
   // 正看着的分类被删掉了：回到全部
   if (S.rTag && !tagList().some((t) => t.id === S.rTag)) S.rTag = null;
   const inTag = (list: Reminder[]) => (S.rTag ? list.filter((r) => matchTag(r, S.rTag!)) : list);
@@ -1333,12 +1801,6 @@ function renderReminders() {
       if (rows.length) html += grp(title, rows.map((r) => remRow(r, { done: true })).join(""), { n: rows.length });
     }
     if (!html) html = emptyHtml("normal", T.noDone, T.noDoneSub, "rem-done");
-  } else if (S.rMode === "undated") {
-    // 待办：没定时间的提醒（先记的在前），再是笔记里没勾掉的 - [ ]（按分类看时不放，笔记没有提醒分类）
-    const list = todo.filter(isUndated).sort((a, b) => a.created_at.localeCompare(b.created_at));
-    if (list.length) html += grp(T.ui.rmUndated, list.map((r) => remRow(r)).join(""), { n: list.length });
-    if (!S.rTag) html += noteTodosHtml();
-    if (!html) html = S.rTag ? emptyHtml("normal", T.noRemInTag, "", "rem-tag") : emptyHtml("happy", T.noUndated, T.noUndatedSub, "undated");
   } else if (S.rMode === "cycle") {
     const list = todo.filter((r) => isRecurring(r.repeat)).sort(byFire);
     const kinds: [string, RepeatKind[]][] = [
@@ -1370,10 +1832,27 @@ function renderReminders() {
       rest = rest.filter((r) => !test(r));
       if (rows.length) html += grp(title, rows.map((r) => remRow(r)).join(""), { n: rows.length, late });
     }
+    // 没定时间的放在最下面一组（先记的在前），和今天页一样；以前单独一栏，刚记的找不着（需求-1.x 第 47.2 节）。组名点了能收起，这台电脑记着
+    const undated = todo.filter((r) => isUndated(r) && !isRunning(r)).sort((a, b) => a.created_at.localeCompare(b.created_at));
+    if (undated.length) {
+      const shut = localStorage.getItem(UNDATED_SHUT) === "1";
+      html += `<div class="grp${shut ? " shut" : ""}" id="grp-undated"><h5><button class="lnk fold" data-fold aria-expanded="${!shut}">${I(shut ? "chevron-right" : "chevron-down")}${esc(T.ui.rmUndated)} · ${undated.length}</button></h5>${shut ? "" : undated.map((r) => remRow(r)).join("")}</div>`;
+    }
     if (!html) html = S.rTag ? emptyHtml("normal", T.noRemInTag, "", "rem-tag") : emptyHtml("sleep", T.noRem(mascotOn()), T.noRemSub);
   }
   $("#rem-groups").innerHTML = html;
+  flashNew();
+  $$<HTMLElement>("#rem-groups [data-rid]").forEach((x) => x.classList.toggle("pick", pickR.has(Number(x.dataset.rid))));
 }
+
+// 「没定时间」组名：点了收起 / 展开
+$("#rem-groups").addEventListener("click", (e) => {
+  if (!(e.target as HTMLElement).closest("[data-fold]")) return;
+  e.stopPropagation();
+  if (localStorage.getItem(UNDATED_SHUT) === "1") localStorage.removeItem(UNDATED_SHUT);
+  else localStorage.setItem(UNDATED_SHUT, "1");
+  renderReminders();
+});
 
 $("#rmode").addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("[data-rmode]");
@@ -1403,26 +1882,20 @@ $(".sbar").addEventListener("click", (e) => {
   go(nav.dataset.view as View);
 });
 
-// ---------- 笔记本：左边列表，右边正文；顶上切「笔记 / 待办」 ----------
-
-/** 「全部」里不显示的分类：放提醒图片的那个（需求-1.x 第 45 节）；设置里打开「『全部』里也显示」就没有 */
-const hiddenCat = () => (S.settings?.pic_cat_all ? null : picCat(S.settings));
+// ---------- 笔记本：左边列表，右边正文 ----------
 
 function filteredNotes() {
   const q = S.q.trim().toLowerCase();
-  // 搜的时候照样搜得到
-  const hide = q ? null : hiddenCat();
   // 选了文件夹：连下面几层一起（需求-1.x 第 45.3 节）
   const inFolder = S.nCat === "all" || S.nCat === "none" ? [] : noteCatAll(S.nCat);
-  const inCat = S.nCat === "all" ? S.notes.filter((n) => !hide || n.tag !== hide) : S.notes.filter((n) => (S.nCat === "none" ? !noteCatDef(n.tag) : !!n.tag && inFolder.includes(n.tag)));
+  const inCat = S.nCat === "all" ? S.notes : S.notes.filter((n) => (S.nCat === "none" ? !noteCatDef(n.tag) : !!n.tag && inFolder.includes(n.tag)));
   return q ? inCat.filter((n) => n.title.toLowerCase().includes(q) || n.body.toLowerCase().includes(q)) : inCat;
 }
 
-/** 笔记本列表上面那一排：全部、各个笔记分类、没分类的（有的话）。点一下筛，再点一下回到全部。「全部」里不显示的那个分类后面带上篇数 */
+/** 笔记本列表上面那一排：全部、各个笔记分类、没分类的（有的话）。点一下筛，再点一下回到全部 */
 function renderNoteCats() {
   if (S.nCat !== "all" && S.nCat !== "none" && !noteCatDef(S.nCat)) S.nCat = "all";
   const none = S.notes.filter((x) => !noteCatDef(x.tag)).length;
-  const hide = hiddenCat();
   const items: [string, string, string][] = [
     ["all", T.all, ""],
     ...noteCatList().map((t) => [t.id, noteCatPath(t.id), tagColor(t.color)] as [string, string, string]),
@@ -1431,7 +1904,7 @@ function renderNoteCats() {
   $("#nb-cats").innerHTML = items
     .map(
       ([id, name, color]) =>
-        `<button class="nbc" data-ncat="${esc(id)}" ${color ? `style="${color}"` : ""} aria-pressed="${S.nCat === id}">${color ? '<i class="sq"></i>' : ""}${esc(name)}${id === hide ? `<small>${S.notes.filter((n) => n.tag === id).length}</small>` : ""}</button>`,
+        `<button class="nbc" data-ncat="${esc(id)}" ${color ? `style="${color}"` : ""} aria-pressed="${S.nCat === id}">${color ? '<i class="sq"></i>' : ""}${esc(name)}</button>`,
     )
     .join("");
 }
@@ -1444,22 +1917,22 @@ $("#nb-cats").addEventListener("click", (e) => {
   renderNotes();
 });
 
-/** 升级时把提醒的图片笔记搬进了「提醒附图」：笔记本顶上说一声，点「知道了」或「改设置」就不再说 */
-function renderNoteTip() {
-  const s = S.settings;
-  const cat = noteCatDef(picCat(s));
-  const tip = $("#nb-tip");
-  tip.hidden = !s?.pic_cat_moved || !cat;
-  tip.innerHTML = tip.hidden ? "" : `${I("info")}<div>${esc(T.picMoved(s!.pic_cat_moved, cat!.name, !s!.pic_cat_all))}</div><button class="btn sm ghost" data-tip="set">${T.picMovedSet}</button><button class="btn sm ghost" data-tip="ok">${T.gotIt}</button>`;
+/** 升级时把「提醒附图」里的图片搬回了各自的待办上（需求-1.x 第 47.1 节）：待办页顶上说一声，点「知道了」就不再说 */
+let picsTip = 0;
+function renderPicsTip() {
+  const tip = $("#rem-tip");
+  tip.hidden = !picsTip;
+  tip.innerHTML = picsTip ? `${I("info")}<div>${esc(T.picsBack(picsTip))}</div><button class="btn sm ghost" data-tip="ok">${T.gotIt}</button>` : "";
 }
-
-$("#nb-tip").addEventListener("click", (e) => {
-  const b = (e.target as HTMLElement).closest<HTMLElement>("[data-tip]");
-  if (!b || !S.settings) return;
-  S.settings.pic_cat_moved = 0;
-  void api.saveSettings(S.settings).catch(() => {});
-  renderNoteTip();
-  if (b.dataset.tip === "set") openSettings("notes", "pic_cat");
+void api.todoPicsTip().then((n) => {
+  picsTip = n;
+  renderPicsTip();
+}, () => {});
+$("#rem-tip").addEventListener("click", (e) => {
+  if (!(e.target as HTMLElement).closest("[data-tip]")) return;
+  picsTip = 0;
+  renderPicsTip();
+  void api.todoPicsTipClear().catch(() => {});
 });
 
 // ---------- 笔记文件夹：在笔记本页，侧栏下面那组换成文件夹树（需求-1.x 第 45.3 节） ----------
@@ -1485,7 +1958,6 @@ const nfCount = (id: string) => {
 
 function renderFolders() {
   const box = $("#side-folders");
-  const hide = hiddenCat();
   // 写到一半被重画（同步来了数据）：接着写
   const key = nfEdit ? (nfEdit.mode === "new" ? `new:${nfEdit.parent ?? ""}` : `ren:${nfEdit.id}`) : "";
   const prev = box.querySelector<HTMLInputElement>("#nf-in");
@@ -1513,7 +1985,7 @@ function renderFolders() {
   const none = S.notes.filter((n) => !noteCatDef(n.tag)).length;
   nfDrawing = true;
   box.innerHTML =
-    top("all", "layers", T.nfAll, S.notes.filter((n) => !hide || n.tag !== hide).length) +
+    top("all", "layers", T.nfAll, S.notes.length) +
     noteCatKids(null).map(row).join("") +
     newRow(null, 0, "gray") +
     (none ? top("none", "inbox", T.nfNone, none) : "");
@@ -1672,12 +2144,14 @@ $("#side-folders").addEventListener("focusout", (e) => {
 });
 
 // 拖动：笔记拖到文件夹上换地方，文件夹拖进别的文件夹（拖到「全部」上是挪到最外层）
-let dragging: { note: number } | { folder: string } | null = null;
+let dragging: { note: number; many: number[] } | { folder: string } | null = null;
 document.addEventListener("dragstart", (e) => {
   const el = e.target as HTMLElement;
   const n = el.closest?.<HTMLElement>("#nb-items [data-nid]");
   const f = el.closest?.<HTMLElement>("#side-folders [data-nf]");
-  dragging = n ? { note: Number(n.dataset.nid) } : f && noteCatDef(f.dataset.nf) ? { folder: f.dataset.nf! } : null;
+  // 拖选中的那几篇里的一篇：几篇一起拖
+  const nid = n ? Number(n.dataset.nid) : 0;
+  dragging = n ? { note: nid, many: pickN.has(nid) && pickN.size > 1 ? [...pickN] : [nid] } : f && noteCatDef(f.dataset.nf) ? { folder: f.dataset.nf! } : null;
   if (!dragging || !e.dataTransfer) return;
   e.dataTransfer.effectAllowed = "move";
   e.dataTransfer.setData("text/plain", "");
@@ -1705,6 +2179,10 @@ $("#side-folders").addEventListener("drop", async (e) => {
   if (!d || !what) return;
   e.preventDefault();
   const to = d.dataset.nfdrop === "all" || d.dataset.nfdrop === "none" ? null : d.dataset.nfdrop!;
+  if ("note" in what && what.many.length > 1) {
+    await moveNotes(what.many, to);
+    return void clearPicks();
+  }
   if ("note" in what) {
     const n = S.notes.find((x) => x.id === what.note);
     if (!n || (n.tag ?? null) === to) return;
@@ -1774,7 +2252,6 @@ $("#nb-look").addEventListener("click", (e) => {
 
 function renderNotes() {
   renderNoteCats();
-  renderNoteTip();
   if (S.view === "notes") renderFolders();
   $$("#nb-look [data-nblook]").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.nblook === "titles") === nbTitles)));
   const q = S.q.trim();
@@ -1784,27 +2261,23 @@ function renderNotes() {
   // 搜的时候要看正文里搜到的那段，照旧完整显示
   $("#nb-items").classList.toggle("titles", nbTitles && !q);
   if (!freshNote && !(S.editing && edNote?.id === S.noteId) && list.length && !list.some((n) => n.id === S.noteId)) S.noteId = list[0].id;
-  // 「全部」里没显示的（提醒附图）：列表最后说一声，点了只看它们
-  const hide = !q && S.nCat === "all" ? hiddenCat() : null;
-  const hidden = hide ? S.notes.filter((n) => n.tag === hide).length : 0;
-  const more = hidden ? `<p class="none nbhid">${I("eye-off")}<span>${esc(T.picHidden(hidden, noteCatDef(hide)!.name))}</span><button class="lnk" data-ncat="${esc(hide!)}">${T.picSee}</button></p>` : "";
   $("#nb-items").innerHTML = list.length
     ? list
         .map((n) => {
           const inBody = !!q && !n.title.toLowerCase().includes(ql);
           const cat = noteCatDef(n.tag);
           const text = snippet(n.body, q, 80);
-          // 只有图片的（提醒加图片时建的那种）：显示前三张小图
+          // 只有图片的：显示前三张小图
           const pics = q || n.body.replace(/!\[[^\]]*\]\(att:[\w.-]+\)/g, "").trim() ? [] : noteImages(n.body).slice(0, 3);
           return `<button class="nbi${n.id === S.noteId && !freshNote ? " on" : ""}" data-nid="${n.id}" draggable="true" ${cat ? `style="${tagColor(cat.color)}"` : ""} title="${T.dblOpen}">
             <b>${cat ? `<span class="sq" title="${esc(cat.name)}"></span>` : ""}<span class="tt">${highlight(esc(n.title || T.blankNote), q)}</span>${n.pinned_at ? I("pin", "pin") : ""}</b>
             ${pics.length ? `<span class="nbpics">${pics.map((f) => `<img src="${esc(attachmentSrc(f))}" alt="" loading="lazy">`).join("")}</span>` : `<small class="${inBody ? "hit" : ""}">${text || T.blankNote}</small>`}
             <span class="mt">${ago(n.updated_at)}${noteIcons(n)}</span></button>`;
         })
-        .join("") + more
+        .join("")
     : q
       ? emptyHtml("normal", T.notFound(mascotOn()), "", "nb-q")
-      : more || (S.nCat !== "all" && S.notes.length
+      : (S.nCat !== "all" && S.notes.length
         ? `<p class="none">${T.catEmpty}</p>`
         : emptyHtml("normal", T.nbEmpty, T.nbEmptySub(S.settings?.hk_qnote ? hotkeyText(S.settings.hk_qnote) : ""), "nb-empty"));
   // 右边：只在看着笔记本时才放编辑器
@@ -1812,6 +2285,7 @@ function renderNotes() {
     if (S.editing) syncOpenNote();
     else renderNoteDoc();
   }
+  $$<HTMLElement>("#nb-items [data-nid]").forEach((x) => x.classList.toggle("pick", pickN.has(Number(x.dataset.nid))));
 }
 
 /** 只看笔记时点了表格上的「格子编辑」：改完写回这张表格（第 n 张）。开着单独窗口的，那边会收到修改 */
@@ -1877,13 +2351,11 @@ function renderNoteDoc() {
   else mountView(n);
 }
 
-/** 待办后面：设过提醒的显示时间（点了改），没设过的「设提醒」 */
+/** 待办后面：以前设过提醒的显示时间（点了改）；不再新设（需求-1.x 第 47.1 节：笔记和待办分开，真要跟进的「转成待办」） */
 function todoExtra(n: Note) {
   return (t: { line: number; text: string }) => {
     const r = todoReminder(n, t.text);
-    return r && !r.done
-      ? `<button class="tag" style="--c:var(--accent)" data-todo-open="${r.id}" title="${T.editRem}">${I("bell")}${timeCol(fireAt(r), true)}</button>`
-      : `<button class="btn sm ghost setr" data-todo-set="${n.id}" data-line="${t.line}" title="${T.setRemTip}">${I("bell-plus")}${T.setRem}</button>`;
+    return r && !r.done ? `<button class="tag" style="--c:var(--accent)" data-todo-open="${r.id}" title="${T.editRem}">${I("bell")}${timeCol(fireAt(r), true)}</button>` : "";
   };
 }
 
@@ -1909,7 +2381,7 @@ function mountView(n: Note) {
   const seek = !!q && (switched || (mine !== null && !mine.done));
   if (mine) mine.done = true;
   doc.innerHTML = `
-    <div class="ed-bar view" id="ne-bar"><span class="sp"></span><span class="saved" id="ne-state"></span><button class="btn sm" id="ne-tidy" data-nact="tidy">${I("sparkles")}${TN.aiButton}</button><button class="btn sm pri" data-nact="edit" title="${TN.editTip}">${I("pencil")}${TN.edit}</button><button class="btn sm ghost icon" data-nact="more" title="${TN.more}" aria-label="${TN.more}">${I("ellipsis")}</button></div>
+    <div class="ed-bar view" id="ne-bar">${viewTools(n)}<span class="sp"></span><span class="saved" id="ne-state"></span><button class="btn sm" id="ne-tidy" data-nact="tidy">${I("sparkles")}${TN.aiButton}</button><button class="btn sm pri" data-nact="edit" title="${TN.editTip}">${I("pencil")}${TN.edit}</button><button class="btn sm ghost icon" data-nact="more" title="${TN.more}" aria-label="${TN.more}">${I("ellipsis")}</button></div>
     <div class="ntitle rd" data-ln="-1" title="${TN.editTip}">${highlight(esc(n.title || T.blankNote), q)}</div>
     <div class="meta" id="ne-meta"></div>
     <div class="dmd ne-view" id="ne-view" tabindex="0" title="${TN.editTip}">${n.body.trim() ? renderMd(n.body, q, todoExtra(n), tableStates(n.uid)) : `<p class="doc-none" data-ln="0">${TN.viewEmpty}</p>`}</div>`;
@@ -1941,10 +2413,20 @@ function leaveEdit() {
 }
 
 /** 笔记右上角 ⋯：置顶、在单独的窗口里编辑、格式化、快捷键、删除（能撤销） */
+/** 只看时左边那两个常用的（需求-1.x 第 47.2 节，作者 12-04 要的）：置顶、单独窗口。编辑时那里是格式工具栏，这两样在「⋯」里。
+ *  「转成待办」不放这里，太容易误点（作者 12-04 定），照旧在「⋯」里 */
+function viewTools(n: Note) {
+  if (!n.id) return "";
+  const b = (act: string, ic: IconName, tip: string, on = false) => `<button class="btn sm ghost icon${on ? " on" : ""}" data-nact="${act}" title="${esc(tip)}" aria-label="${esc(tip)}"${on ? ' aria-pressed="true"' : ""}>${I(ic)}</button>`;
+  return `<span class="vtools">${b("pin", "pin", n.pinned_at ? T.unpin : T.pin, !!n.pinned_at)}${b("win", "app-window", T.openWindow)}</span>`;
+}
+
 function noteMenu(btn: HTMLElement, n: Note) {
   const linked = n.reminder_id ? S.reminders.find((r) => r.id === n.reminder_id) : undefined;
-  menu.innerHTML = `${n.id ? `<button class="mi" data-nm="pin">${I("pin")}${n.pinned_at ? T.unpin : T.pin}</button><button class="mi" data-nm="win">${I("app-window")}${T.openWindow}</button>` : ""}
-    ${n.id ? `<button class="mi" data-nm="rem" title="${TN.remTip}">${I(linked ? "bell" : "bell-plus")}${linked ? TN.remEdit : TN.remAdd}</button>` : ""}
+  // 只看时置顶、单独窗口已经摆在左边了，「⋯」里不重复
+  const viewing = !noteEd;
+  menu.innerHTML = `${n.id && !viewing ? `<button class="mi" data-nm="pin">${I("pin")}${n.pinned_at ? T.unpin : T.pin}</button><button class="mi" data-nm="win">${I("app-window")}${T.openWindow}</button>` : ""}
+    ${n.id ? (linked ? `<button class="mi" data-nm="rem">${I("bell")}${TN.remEdit}</button>` : `<button class="mi" data-nm="totodo" title="${TN.toTodoTip}">${I("list-todo")}${T.m.toTodo}</button>`) : ""}
     <button class="mi" data-nm="fmt" title="${TN.fmtTip}">${I("wand-sparkles")}${TN.fmt}<kbd>Shift Alt F</kbd></button>
     <button class="mi" data-nm="keys">${I("keyboard")}${TN.keys}</button>
     ${n.id ? `<div class="msep"></div><button class="mi danger" data-nm="del">${I("trash-2")}${T.del}</button>` : ""}`;
@@ -1957,12 +2439,9 @@ function noteMenu(btn: HTMLElement, n: Note) {
       await api.pinNote(n.id, !n.pinned_at).catch((err) => say(errText(err)));
       say(n.pinned_at ? T.unpinned : T.pinnedNow);
     } else if (m === "win") openNoteWindow(n.id);
-    else if (m === "rem") {
-      // 笔记加待办、设提醒（需求-1.x 第 42.2 节）：时间空着就是待办；存好后关联这篇笔记
-      if (linked) return openEditor(structuredClone(linked));
-      const title = (noteEd ? $<HTMLInputElement>("#ne-title").value.trim() : "") || n.title;
-      openEditor(newReminder({ title, due_at: NO_DATE }), { afterSave: (saved) => void api.linkNoteReminder(n.id, saved.id).catch((err) => say(errText(err))) });
-    } else if (m === "fmt") {
+    // 以前关联过的待办：照旧能打开；没关联的「转成待办」（搬过去，需求-1.x 第 47.1 节）
+    else if (m === "rem" && linked) openViewer(linked);
+    else if (m === "totodo") void noteToTodo(n); else if (m === "fmt") {
       if (!noteEd) enterEdit();
       noteEd?.format();
     }
@@ -2008,32 +2487,13 @@ function setTodoReminder(n: Note, line: number) {
   if (t) openEditor(newReminder({ title: t.text, note_uid: n.uid, todo: t.text }));
 }
 
-/** 待办：所有笔记里没勾掉的 - [ ]，按笔记分组。方形的勾（它属于笔记），和提醒的圆形完成勾分开 */
-/** 提醒页「待办」下面：笔记里没勾掉的 - [ ]，一篇笔记一组（以前在笔记本里单独一页，需求-1.x 第 40 节） */
-function noteTodosHtml() {
-  const groups = S.notes.map((n) => ({ n, list: todos(n.body).filter((t) => !t.done) })).filter((g) => g.list.length);
-  return groups
-        .map(
-          ({ n, list }) => `<div class="grp"><h5><button class="lnk" data-open-note="${n.id}">${I("file-text")}${esc(n.title || T.blankNote)}</button></h5>
-          ${list
-            .map((t) => {
-              const r = todoReminder(n, t.text);
-              const rem =
-                r && !r.done
-                  ? `<button class="tag" style="--c:var(--accent)" data-todo-open="${r.id}" title="${T.editRem}">${I("bell")}${timeCol(fireAt(r), true)}</button>`
-                  : `<button class="btn sm ghost setr" data-todo-set="${n.id}" data-line="${t.line}" title="${T.setRemTip}">${I("bell-plus")}${T.setRem}</button>`;
-              return `<div class="it todo"><button class="chk" data-tbox="${n.id}" data-line="${t.line}" aria-label="${T.tick}">${I("check")}</button><span class="t">${inline(t.text)}</span>${rem}</div>`;
-            })
-            .join("")}</div>`,
-        )
-        .join("");
-}
-
-/** 到提醒页的「待办」 */
+/** 到待办页「没定时间」那一组（在「还没做的」最下面）：收起着的展开，滚过去 */
 function showUndated() {
-  S.rMode = "undated";
+  S.rMode = "todo";
   S.rTag = null;
+  localStorage.removeItem(UNDATED_SHUT);
   go("reminders");
+  requestAnimationFrame(() => $("#grp-undated")?.scrollIntoView({ block: "start", behavior: "smooth" }));
 }
 
 /** 笔记正文和待办页里：勾选框、设提醒、改提醒 */
@@ -2116,6 +2576,15 @@ $("#nb-items").addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("[data-nid]");
   if (!b) return;
   const id = Number(b.dataset.nid);
+  // Ctrl / Shift 点：多选（需求-1.x 第 47.2 节）
+  if (e.ctrlKey || e.metaKey || e.shiftKey) {
+    if (!pickN.size && S.noteId && S.noteId !== id) pickN.add(S.noteId);
+    pickRange(pickN, id, anchorN || S.noteId || id, noteOrder(), e.shiftKey);
+    anchorN = id;
+    return paintPicks();
+  }
+  clearPicks();
+  anchorN = id;
   if (e.detail >= 2) return openNoteWindow(id);
   if (id === S.noteId && !freshNote && S.editing) return;
   if (S.editing) finishEdit();
@@ -2440,9 +2909,9 @@ async function remindText(text: string, anchor: HTMLElement) {
     if (!n?.id) return;
     const same = parsed?.type === "reminder" && parsed.due === res.due;
     await api.saveReminder(
+      // 待办和笔记分开（需求-1.x 第 47.1 节）：记成一条普通待办，不再关联这篇笔记
       newReminder({
         title,
-        note_uid: n.uid,
         due_at: res.due,
         ...(same && parsed?.type === "reminder" ? { repeat: parsed.repeat, urgent: parsed.urgent, tag: parsed.tag, detail: parsed.detail } : {}),
       }),
@@ -2591,12 +3060,21 @@ $("#nb-doc").addEventListener("click", async (e) => {
     case "win":
       openNoteWindow(S.noteId);
       break;
+    case "pin":
+      if (n?.id) {
+        await api.pinNote(n.id, !n.pinned_at).catch((err) => say(errText(err)));
+        say(n.pinned_at ? T.unpinned : T.pinnedNow);
+      }
+      break;
+    case "totodo":
+      if (n?.id) void noteToTodo(n);
+      break;
     case "cat":
       catMenu(b);
       break;
     case "rem": {
       const r = S.reminders.find((x) => x.id === n?.reminder_id);
-      if (r) openEditor(structuredClone(r));
+      if (r) openViewer(r);
       break;
     }
   }
@@ -2614,10 +3092,11 @@ function renderTrash() {
   const items = [
     ...S.trash.reminders.map((r) => ({ kind: "reminder" as TrashKind, id: r.id, title: r.title, at: r.deleted_at ?? "", sub: T.trashRem(timeCol(r.due_at, true)) })),
     ...S.trash.notes.map((n) => ({ kind: "note" as TrashKind, id: n.id, title: n.title || T.blankNote, at: n.deleted_at ?? "", sub: T.trashNote })),
+    ...S.trash.otps.map((o) => ({ kind: "otp" as TrashKind, id: o.id, title: o.name, at: o.deleted_at, sub: T.trashOtp(o.acct) })),
   ].sort((a, b) => b.at.localeCompare(a.at));
   $<HTMLButtonElement>("#trash-empty").disabled = !items.length;
   const row = (it: (typeof items)[number]) => `<div class="it" data-kind="${it.kind}" data-id="${it.id}">
-      <span class="ico">${I(it.kind === "reminder" ? "bell" : "file-text")}</span>
+      <span class="ico">${I(it.kind === "reminder" ? "bell" : it.kind === "otp" ? "shield-check" : "file-text")}</span>
       <span class="t">${esc(it.title)}<small>${esc(it.sub)}</small></span>
       <span class="tm">${trashLeft(it.at)}</span>
       <span class="hacts"><button class="btn sm" data-tact="restore">${T.restore}</button><button class="btn sm ghost danger" data-tact="purge">${T.purge}</button></span></div>`;
@@ -2638,14 +3117,14 @@ $("#trash-list").addEventListener("click", async (e) => {
   if (action === "purge" && !armed(b, T.surePurge)) return;
   try {
     await api.trashAction(kind, Number(row.dataset.id), action);
-    say(action === "purge" ? T.purged : kind === "reminder" ? T.restoredRem : T.restoredNote);
+    say(action === "purge" ? T.purged : kind === "reminder" ? T.restoredRem : kind === "otp" ? T.restoredOtp : T.restoredNote);
   } catch (err) {
     say(errText(err));
   }
 });
 $("#trash-back").onclick = () => go("settings");
 $("#trash-empty").onclick = () => {
-  const n = S.trash.reminders.length + S.trash.notes.length;
+  const n = S.trash.reminders.length + S.trash.notes.length + S.trash.otps.length;
   confirmBox(T.emptyAsk, T.emptyWhy(n), T.purge, async () => {
     try {
       say(T.purgedN(await api.emptyTrash()));
@@ -2935,6 +3414,7 @@ function go(view: View) {
   if (view === "settings") void renderSettings();
   if (view === "reminders") renderReminders();
   if (view === "notes") renderNotes();
+  if (view === "otp") void loadOtp();
   renderCounts();
 }
 
@@ -2945,20 +3425,24 @@ hooks.afterSave = () => {
   void checkNotice();
 };
 hooks.renderUpdate = renderUpdate;
+hooks.say = (msg) => say(msg);
 
 /** 从别的窗口跳过来：打开某条笔记、某条提醒，或者某一页 */
 function applyNav(nav: Nav) {
   const r = nav.reminderId ? S.reminders.find((x) => x.id === nav.reminderId) : null;
   if (r) {
     go("reminders");
-    openEditor(structuredClone(r));
+    // 先看详情（需求-1.x 第 47.2 节），卡片上点小图、组件上点一条都到这里
+    openViewer(r);
   } else if (nav.noteId) openNote(nav.noteId, nav.find ?? "");
   else {
     // 桌面组件里点「还有 N 条」：笔记本按分类筛好；点「组件设置」：直接到那一页
     if (nav.view === "notes" && nav.sub) S.nCat = nav.sub;
     if (nav.view === "settings") return openSettings(nav.sub, nav.row);
     if (nav.view === "todos") return showUndated();
-    go((["today", "reminders", "notes", "settings", "trash"].includes(nav.view) ? nav.view : "today") as View);
+    go((["today", "reminders", "notes", "otp", "settings", "trash"].includes(nav.view) ? nav.view : "today") as View);
+    // 快捷框里粘了一串密钥：到 2FA 页写名字（需求-1.x 第 46 节）
+    if (nav.view === "otp" && nav.sub === "add") openOtpAdd(nav.find ?? "");
   }
 }
 

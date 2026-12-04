@@ -9,7 +9,12 @@ export interface RepeatRule {
   every: number;
   month?: number;
   nth?: number;
+  /** monthly 选了好几天：1–31，32 是最后一天（1.0.15 加，需求-1.x 第 47.4 节）；只选一天时空着、用 monthday */
+  monthdays?: number[];
 }
+
+/** 每月最后一天在 monthdays 里写 32 */
+export const LAST_DAY = 32;
 
 export const isRecurring = (r: RepeatRule) => !!r.kind && r.kind !== "none";
 
@@ -40,8 +45,11 @@ export function matches(r: RepeatRule, base: Date, d: Date): boolean {
       return ((weeks % n) + n) % n === 0;
     }
     case "monthly": {
+      // 选了好几天的：这个月没有的日子挪到月底，同一天只算一次
+      const last = lastDayOfMonth(d);
+      if (r.monthdays?.length) return r.monthdays.some((x) => x >= 1 && d.getDate() === Math.min(x, last));
       const want = r.monthday || base.getDate();
-      return d.getDate() === Math.min(want, lastDayOfMonth(d));
+      return d.getDate() === Math.min(want, last);
     }
     case "interval": {
       const diff = daysBetween(base, d);
@@ -92,4 +100,34 @@ export function normalize(r: RepeatRule, due: Date, now = new Date()): Date {
   if (!isRecurring(r)) return due;
   const after = due > now ? new Date(due.getTime() - 60000) : now;
   return nextAfter(r, due, after) ?? due;
+}
+
+/**
+ * 每月选了哪几天，整理好存起来：去重、从小到大，32 是最后一天。
+ * 只选一天的写成 monthday（monthdays 空着，和旧版一样）；只选了最后一天的是 month_last；一天都没选回 null
+ */
+export function monthlyRule(picked: number[]): { kind: "monthly" | "month_last"; monthday: number; monthdays: number[] } | null {
+  const ds = [...new Set(picked.filter((x) => Number.isInteger(x) && x >= 1 && x <= LAST_DAY))].sort((a, b) => a - b);
+  if (!ds.length) return null;
+  if (ds.length === 1 && ds[0] === LAST_DAY) return { kind: "month_last", monthday: 0, monthdays: [] };
+  if (ds.length === 1) return { kind: "monthly", monthday: ds[0], monthdays: [] };
+  return { kind: "monthly", monthday: Math.min(ds[0], 31), monthdays: ds };
+}
+
+/** 选了的几天写成一句话里的那段：「1、5、7 号」「1–10 号、15 号」「15 号、最后一天」。连着三天以上的写成一段 */
+export function monthdaysText(days: number[]): string {
+  const ds = [...new Set(days)].filter((x) => x >= 1 && x <= 31).sort((a, b) => a - b);
+  const toks: string[] = [];
+  let range = false;
+  for (let i = 0; i < ds.length; ) {
+    let j = i;
+    while (j + 1 < ds.length && ds[j + 1] === ds[j] + 1) j++;
+    if (j - i >= 2) {
+      toks.push(`${ds[i]}–${ds[j]}`);
+      range = true;
+    } else toks.push(...ds.slice(i, j + 1).map(String));
+    i = j + 1;
+  }
+  const nums = toks.length ? (range ? toks.map((x) => `${x} 号`).join("、") : `${toks.join("、")} 号`) : "";
+  return [nums, days.includes(LAST_DAY) ? "最后一天" : ""].filter(Boolean).join("、");
 }

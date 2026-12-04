@@ -392,9 +392,9 @@ async function remindText(text: string, anchor: HTMLElement) {
     if (pendingSave) await save();
     const same = parsed?.type === "reminder" && parsed.due === res.due;
     await api.saveReminder(
+      // 待办和笔记分开（需求-1.x 第 47.1 节）：记成一条普通待办，不再关联这篇笔记
       newReminder({
         title,
-        note_uid: note.uid,
         due_at: res.due,
         ...(same && parsed?.type === "reminder" ? { repeat: parsed.repeat, urgent: parsed.urgent, tag: parsed.tag, detail: parsed.detail } : {}),
       }),

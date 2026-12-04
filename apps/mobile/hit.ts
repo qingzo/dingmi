@@ -24,7 +24,7 @@ export function reminderHits(text: string, st: HitState, now = new Date()): Pars
 /** 存的时候用的时间和重复：照编辑面板保存时一样，排到下一次（显示和存的是同一个） */
 export function hitWhen(p: ParsedReminder, now = new Date()): { due: string; repeat: Repeat } {
   const r = p.repeat;
-  const repeat = { kind: r.kind, days: [...r.days], monthday: r.monthday, every: r.every, month: r.month ?? 0, nth: r.nth ?? 0 };
+  const repeat = { kind: r.kind, days: [...r.days], monthday: r.monthday, every: r.every, month: r.month ?? 0, nth: r.nth ?? 0, ...(r.monthdays?.length ? { monthdays: [...r.monthdays] } : {}) };
   return { due: fmtMin(normalize(repeat, parseDT(p.due) ?? now, now)), repeat };
 }
 

@@ -11,6 +11,12 @@ pub struct Settings {
     pub hk_qnote: String,
     pub hk_main: String,
     pub hk_focus: String,
+    /// 打开 2FA（需求-1.x 第 46 节）：快捷框直接列出 2FA；空着是不用（只属于这台电脑）
+    pub hk_otp: String,
+    /// 有 2FA 以后第一次启动时看过 2FA 的默认快捷键能不能用（被占了悄悄换一个，见 lib.rs settle_otp_hotkey）
+    pub hk_otp_ready: bool,
+    /// 2FA 快捷键弹出来的框里回车后直接粘回原来的地方；默认关，只复制（只属于这台电脑）
+    pub otp_paste: bool,
     pub ai_base: String,
     pub ai_model: String,
     pub ai_key: String,
@@ -48,14 +54,6 @@ pub struct Settings {
     pub note_cats: Vec<TagDef>,
     /// 旧数据里笔记用的提醒分类已经搬进笔记分类了（见 upgrade_note_cats）
     pub note_cats_ready: bool,
-    /// 提醒加图片时新建的那篇笔记放进哪个笔记分类（需求-1.x 第 45 节）；空着是不分类，默认「提醒附图」
-    pub pic_cat: String,
-    /// 「全部」里也显示 pic_cat 里的笔记；默认不显示，免得提醒的图片把笔记本堆满
-    pub pic_cat_all: bool,
-    /// 已经加过「提醒附图」、把以前提醒的图片笔记搬进去了（只属于这台电脑，见 upgrade_pic_cat）
-    pub pic_cat_ready: bool,
-    /// 升级时搬了几篇，笔记本顶上说一声，点了「知道了」清零（只属于这台电脑）
-    pub pic_cat_moved: u32,
     /// 自动检查更新（只属于这台电脑）：关了就只在「设置 → 关于」里点按钮时检查
     pub auto_update: bool,
     /// 桌面组件（只属于这台电脑）
@@ -155,7 +153,6 @@ pub fn remove_note_cat(s: &mut Settings, id: &str) -> Result<Option<String>, ()>
     for t in s.note_cats.iter_mut().filter(|t| t.parent.as_deref() == Some(id)) {
         t.parent = up.clone();
     }
-    s.fix_pic_cat();
     Ok(up)
 }
 
@@ -168,15 +165,12 @@ pub fn default_tags() -> Vec<TagDef> {
 }
 
 pub fn default_note_cats() -> Vec<TagDef> {
-    defs(&[("toread", "待看", "orange"), ("idea", "灵感", "purple"), ("ref", "资料", "teal"), (PIC_CAT, "提醒附图", "gray")])
+    defs(&[("toread", "待看", "orange"), ("idea", "灵感", "purple"), ("ref", "资料", "teal")])
 }
 
-/// 放提醒图片的笔记分类（1.0.13 加的，需求-1.x 第 45 节）
+/// 1.0.13 放提醒图片的笔记分类「提醒附图」（需求-1.x 第 45 节）。1.0.15 起图片挂在待办上（第 47.1 节），
+/// 升级时搬回待办、空了就删掉（upgrade_todo_pics）；还留着的（自己往里放了笔记）就是普通的文件夹
 pub const PIC_CAT: &str = "rpic";
-
-fn pic_cat_def() -> TagDef {
-    default_note_cats().into_iter().find(|t| t.id == PIC_CAT).unwrap()
-}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -185,6 +179,9 @@ impl Default for Settings {
             hk_qnote: "Ctrl+Alt+N".into(),
             hk_main: "Ctrl+Alt+H".into(),
             hk_focus: "Ctrl+Alt+F".into(),
+            hk_otp: "Ctrl+Alt+Y".into(),
+            hk_otp_ready: false,
+            otp_paste: false,
             ai_base: "https://api.deepseek.com".into(),
             ai_model: "deepseek-chat".into(),
             ai_key: String::new(),
@@ -207,10 +204,6 @@ impl Default for Settings {
             tags: default_tags(),
             note_cats: default_note_cats(),
             note_cats_ready: false,
-            pic_cat: PIC_CAT.into(),
-            pic_cat_all: false,
-            pic_cat_ready: false,
-            pic_cat_moved: 0,
             auto_update: true,
             widget: false,
             widget_hide: Vec::new(),
@@ -266,11 +259,6 @@ pub struct Shared {
     pub sound_volume: Option<u32>,
     #[serde(default)]
     pub sound_loop: Option<bool>,
-    /// 提醒的图片放哪个分类、「全部」里显不显示（1.0.13 加的），旧版本传来的没有，同上
-    #[serde(default)]
-    pub pic_cat: Option<String>,
-    #[serde(default)]
-    pub pic_cat_all: Option<bool>,
 }
 
 pub const SHARED_UID: &str = "settings";
@@ -298,8 +286,6 @@ impl Settings {
             sound_urgent: Some(self.sound_urgent.clone()),
             sound_volume: Some(self.sound_volume),
             sound_loop: Some(self.sound_loop),
-            pic_cat: Some(self.pic_cat.clone()),
-            pic_cat_all: Some(self.pic_cat_all),
         }
     }
 
@@ -340,25 +326,6 @@ impl Settings {
         }
         if let Some(l) = s.sound_loop {
             self.sound_loop = l;
-        }
-        if let Some(p) = &s.pic_cat {
-            self.pic_cat = p.clone();
-        }
-        if let Some(a) = s.pic_cat_all {
-            self.pic_cat_all = a;
-        }
-        // 传来的笔记分类里没有「提醒附图」，可图片还放在那（旧版本传来的、那台电脑还没升级时存的）：放回来，
-        // 不然这些笔记看着像没分类。真删掉了的，删的时候已经改成不分类了（fix_pic_cat）
-        if self.pic_cat == PIC_CAT && !self.note_cats.iter().any(|t| t.id == PIC_CAT) {
-            self.note_cats.push(pic_cat_def());
-        }
-        self.fix_pic_cat();
-    }
-
-    /// 放提醒图片的分类被删掉了：以后不分类
-    pub fn fix_pic_cat(&mut self) {
-        if !self.pic_cat.is_empty() && !self.note_cats.iter().any(|t| t.id == self.pic_cat) {
-            self.pic_cat.clear();
         }
     }
 }
@@ -422,34 +389,65 @@ pub fn upgrade_note_cats(c: &Connection, s: &mut Settings) -> rusqlite::Result<(
     }
 }
 
-/// 1.0.13 加了「提醒附图」（需求-1.x 第 45 节）：笔记分类里补上它，以前提醒加图片时建的笔记（关联了提醒、没有分类、
-/// 正文只有图片）搬进去，正文有字的不动。只做一次，回搬了几篇。
-/// 几台电脑各自做，结果一样；分类只存本机，免得盖掉别的电脑上刚删掉它的设置（下次改共用设置时一起传出去）
-pub fn upgrade_pic_cat(c: &Connection, s: &mut Settings) -> rusqlite::Result<u32> {
-    if s.pic_cat_ready {
+/// 升级时已经把「提醒附图」里的图片搬回待办了（kv，只属于这台电脑）
+const TODO_PICS_READY: &str = "todo_pics_ready";
+/// 升级时搬了几篇，待办页顶上说一声，点了「知道了」清掉（kv，只属于这台电脑）
+pub const TODO_PICS_MOVED: &str = "todo_pics_moved";
+
+/// 1.0.15 起图片挂在待办上（需求-1.x 第 47.1 节）：以前提醒加图片时自动建的那篇笔记（关联了待办、正文只有图片，
+/// 在放图片的那个分类里或者没分类），图片搬到那条待办上，笔记进回收站（关联和分类清掉，修改时间不变）。正文有字的不动，
+/// 照旧是关联着待办的笔记。搬完那个分类空了（没有笔记、没有子文件夹）就从笔记分类里去掉。只做一次，回搬了几篇。
+/// 要在别的升级存设置之前做：1.0.13 存的「放进哪个分类」（pic_cat）只在设置的原文里还看得到。
+/// 几台电脑各自做，结果一样；分类只存本机（启动时还没收到别的电脑的共用设置，传出去会盖掉别人刚改的）
+pub fn upgrade_todo_pics(c: &Connection, s: &mut Settings) -> rusqlite::Result<u32> {
+    if db::kv_get(c, TODO_PICS_READY).is_some() {
         return Ok(0);
     }
-    if s.pic_cat == PIC_CAT && !s.note_cats.iter().any(|t| t.id == PIC_CAT) {
-        s.note_cats.push(pic_cat_def());
-    }
-    s.fix_pic_cat();
+    let cat: String = db::kv_get(c, "settings")
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("pic_cat").and_then(|x| x.as_str()).map(str::to_string))
+        .unwrap_or_else(|| PIC_CAT.into());
+    let rows: Vec<(i64, String, String)> = {
+        let mut st = c.prepare(
+            "SELECT n.id, n.body, r.uid FROM notes n JOIN reminders r ON r.id=n.reminder_id
+             WHERE n.deleted_at IS NULL AND n.purged=0 AND r.purged=0 AND (n.tag IS NULL OR n.tag=?1)",
+        )?;
+        let rows = st.query_map([&cat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let tx = c.unchecked_transaction()?;
     let mut moved = 0;
-    if !s.pic_cat.is_empty() {
-        let ids: Vec<(i64, String)> = {
-            let mut st = c.prepare("SELECT id, body FROM notes WHERE tag IS NULL AND reminder_id IS NOT NULL AND deleted_at IS NULL AND purged=0")?;
-            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        for (id, body) in ids {
-            if only_pics(&body) {
-                db::set_note_tag(c, id, Some(&s.pic_cat))?;
-                moved += 1;
-            }
+    for (id, body, r_uid) in rows {
+        if !only_pics(&body) {
+            continue;
+        }
+        let ver = crate::clock::next();
+        for f in db::body_attachments(&body) {
+            tx.execute(
+                "UPDATE attachments SET reminder_uid=?2, note_uid=NULL, ver=?3, dirty=1 WHERE file=?1 AND purged=0",
+                rusqlite::params![f, r_uid, ver],
+            )?;
+        }
+        tx.execute(
+            "UPDATE notes SET deleted_at=?2, reminder_id=NULL, reminder_uid=NULL, tag=NULL, ver=?3, dirty=1 WHERE id=?1",
+            rusqlite::params![id, db::now_sec(), ver],
+        )?;
+        moved += 1;
+    }
+    if !cat.is_empty() && s.note_cats.iter().any(|t| t.id == cat) && !s.note_cats.iter().any(|t| t.parent.as_deref() == Some(cat.as_str())) {
+        let used: i64 = tx.query_row("SELECT COUNT(*) FROM notes WHERE tag=?1 AND deleted_at IS NULL AND purged=0", [&cat], |r| r.get(0))?;
+        if used == 0 {
+            // 回收站里还有放在这里的笔记：恢复时是没分类
+            db::move_note_tag(&tx, &cat, None)?;
+            s.note_cats.retain(|t| t.id != cat);
         }
     }
-    s.pic_cat_ready = true;
-    s.pic_cat_moved = moved;
-    save_local(c, s)?;
+    db::kv_set(&tx, TODO_PICS_READY, "1")?;
+    if moved > 0 {
+        db::kv_set(&tx, TODO_PICS_MOVED, &moved.to_string())?;
+    }
+    save_local(&tx, s)?;
+    tx.commit()?;
     Ok(moved)
 }
 
@@ -513,12 +511,10 @@ mod tests {
         c.merge_shared(&old);
         assert_eq!(c.tags.len(), 1);
         // 笔记分类也跟着走；旧版本传来的没有笔记分类，保留自己的
-        // （放图片的分类也删了，存的时候 fix_pic_cat 会改成不分类）
         a.note_cats.truncate(1);
-        a.fix_pic_cat();
         c.merge_shared(&a.shared());
         assert_eq!(c.note_cats.len(), 1);
-        let old: Shared = serde_json::from_str(&serde_json::to_string(&Settings::default().shared()).unwrap().replace(r#","note_cats":"#, r#","y":"#).replace(r#""pic_cat":"#, r#""z":"#)).unwrap();
+        let old: Shared = serde_json::from_str(&serde_json::to_string(&Settings::default().shared()).unwrap().replace(r#","note_cats":"#, r#","y":"#)).unwrap();
         c.merge_shared(&old);
         assert_eq!(c.note_cats.len(), 1);
         // 网页关键字、随手算也跟着走；旧版本传来的没有，保留自己的
@@ -557,8 +553,8 @@ mod tests {
         let mut s: Settings = serde_json::from_str(r#"{"hk_flash":"Alt+Q"}"#).unwrap();
         upgrade_note_cats(&c, &mut s).unwrap();
         let ids: Vec<&str> = s.note_cats.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, ["toread", "idea", "ref", "rpic", "like", "work"]);
-        assert_eq!(s.note_cats[4].name, "喜好");
+        assert_eq!(ids, ["toread", "idea", "ref", "like", "work"]);
+        assert_eq!(s.note_cats[3].name, "喜好");
         assert!(load(&c).unwrap().note_cats_ready);
         // 有东西搬过来才算改了共用设置，要同步给别的电脑
         assert!(db::shared_get(&c, SHARED_UID).is_some());
@@ -576,75 +572,58 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_moves_reminder_pics() {
-        let dir = std::env::temp_dir().join(format!("dingmi-piccat-{}", uuid::Uuid::new_v4().simple()));
+    fn upgrade_moves_pics_to_todos() {
+        let dir = std::env::temp_dir().join(format!("dingmi-todopics-{}", uuid::Uuid::new_v4().simple()));
         let c = db::open(&dir).unwrap();
         let rid = db::upsert_reminder(&c, &db::Reminder { title: "报表修改".into(), due_at: "2026-11-26 15:45".into(), ..Default::default() }).unwrap();
-        let add = |body: &str, tag: Option<&str>, rem: bool| {
-            let n = db::Note { title: "x".into(), body: body.into(), tag: tag.map(Into::into), reminder_id: rem.then_some(rid), ..Default::default() };
-            db::upsert_note(&c, &n).unwrap()
+        let att = |n: &str| db::save_file(&c, &dir, "image/png", "", n.as_bytes(), None, None).unwrap();
+        let (a1, a2, a3, a4) = (att("1"), att("2"), att("3"), att("4"));
+        let add = |body: String, tag: Option<&str>, rem: bool| {
+            let n = db::Note { title: "x".into(), body, tag: tag.map(Into::into), reminder_id: rem.then_some(rid), ..Default::default() };
+            let id = db::upsert_note(&c, &n).unwrap();
+            let uid = db::get_note(&c, id).unwrap().unwrap().uid;
+            db::attach_to_note(&c, &db::body_attachments(&n.body), &uid).unwrap();
+            id
         };
-        let pics = add("![](att:a1.png)\n![](att:b-2.jpg)\n", None, true);
-        let text = add("交周报\n\n![](att:c.png)", None, true);
-        let tagged = add("![](att:d.png)", Some("ref"), true);
-        let loose = add("![](att:e.png)", None, false);
-        let empty = add("", None, true);
-        let tag = |id: i64| db::list_notes(&c).unwrap().into_iter().find(|n| n.id == id).unwrap().tag;
-        let before = db::list_notes(&c).unwrap().into_iter().find(|n| n.id == pics).unwrap().updated_at;
+        let pics = add(format!("![](att:{a1})\n![](att:{a2})\n"), Some(PIC_CAT), true);
+        let untagged = add(format!("![](att:{a3})"), None, true);
+        let text = add(format!("交周报\n\n![](att:{a4})"), Some(PIC_CAT), true);
+        let loose = add("![](att:zz.png)".into(), Some(PIC_CAT), false);
+        // 1.0.13 的设置：「提醒附图」在笔记分类里，pic_cat 写在设置原文里
+        db::kv_set(&c, "settings", r#"{"note_cats":[{"id":"toread","name":"待看","color":"orange"},{"id":"rpic","name":"提醒附图","color":"gray"}],"note_cats_ready":true,"pic_cat":"rpic","pic_cat_ready":true}"#).unwrap();
+        let mut s = load(&c).unwrap();
+        assert_eq!(upgrade_todo_pics(&c, &mut s).unwrap(), 2);
+        // 只有图片的两篇：图片挂到待办上，笔记进回收站
+        assert_eq!(db::get_reminder(&c, rid).unwrap().unwrap().pics, vec![a1.clone(), a2.clone(), a3.clone()]);
+        assert!(db::get_note(&c, pics).unwrap().is_none() && db::get_note(&c, untagged).unwrap().is_none());
+        assert!(db::list_trash(&c).unwrap().notes.iter().all(|n| n.tag.is_none() && n.reminder_id.is_none()));
+        // 有字的、没关联待办的不动；「提醒附图」里还有笔记，分类留着
+        assert!(db::get_note(&c, text).unwrap().is_some() && db::get_note(&c, loose).unwrap().is_some());
+        assert!(s.note_cats.iter().any(|t| t.id == PIC_CAT));
+        assert_eq!(db::kv_get(&c, TODO_PICS_MOVED).as_deref(), Some("2"));
+        // 彻底删除回收站里的那两篇：图片已经不归它们，不跟着删
+        db::purge_trash(&c, None).unwrap();
+        assert_eq!(db::get_reminder(&c, rid).unwrap().unwrap().pics.len(), 3);
+        // 只做一次
+        assert_eq!(upgrade_todo_pics(&c, &mut s).unwrap(), 0);
 
-        // 1.0.12 的设置：笔记分类里没有「提醒附图」，补在后面；只搬关联了提醒、没分类、正文只有图片的
-        let mut s: Settings = serde_json::from_str(r#"{"note_cats":[{"id":"toread","name":"待看","color":"orange"}],"note_cats_ready":true}"#).unwrap();
-        assert_eq!(upgrade_pic_cat(&c, &mut s).unwrap(), 1);
-        assert_eq!(s.note_cats.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["toread", "rpic"]);
-        assert_eq!(tag(pics).as_deref(), Some("rpic"));
-        assert_eq!([tag(text), tag(tagged), tag(loose), tag(empty)], [None, Some("ref".into()), None, None]);
-        // 搬了不算改过内容；本机记着搬了几篇；分类只存本机，不当成共用设置的改动
-        assert_eq!(db::list_notes(&c).unwrap().into_iter().find(|n| n.id == pics).unwrap().updated_at, before);
-        let saved = load(&c).unwrap();
-        assert!(saved.pic_cat_ready && saved.pic_cat_moved == 1 && !saved.pic_cat_all);
-        assert!(db::shared_get(&c, SHARED_UID).is_none());
-        // 只做一次：删掉「提醒附图」以后不会再加回来
-        s.note_cats.truncate(1);
-        s.fix_pic_cat();
-        assert_eq!(upgrade_pic_cat(&c, &mut s).unwrap(), 0);
-        assert_eq!((s.note_cats.len(), s.pic_cat.as_str()), (1, ""));
+        // 另一台电脑：「提醒附图」里只有图片笔记，搬完空了就去掉；存的设置里没有 pic_cat 了
+        let dir2 = std::env::temp_dir().join(format!("dingmi-todopics-{}", uuid::Uuid::new_v4().simple()));
+        let c2 = db::open(&dir2).unwrap();
+        let rid2 = db::upsert_reminder(&c2, &db::Reminder { title: "填表".into(), due_at: db::NO_DATE.into(), ..Default::default() }).unwrap();
+        let f = db::save_file(&c2, &dir2, "image/png", "", b"x", None, None).unwrap();
+        db::upsert_note(&c2, &db::Note { title: "填表".into(), body: format!("![](att:{f})"), tag: Some(PIC_CAT.into()), reminder_id: Some(rid2), ..Default::default() }).unwrap();
+        db::kv_set(&c2, "settings", r#"{"note_cats":[{"id":"rpic","name":"提醒附图","color":"gray"}],"pic_cat":"rpic"}"#).unwrap();
+        let mut s2 = load(&c2).unwrap();
+        assert_eq!(upgrade_todo_pics(&c2, &mut s2).unwrap(), 1);
+        assert!(s2.note_cats.is_empty());
+        let saved = db::kv_get(&c2, "settings").unwrap();
+        assert!(!saved.contains("pic_cat") && !saved.contains("rpic"), "{saved}");
+        // 分类只存本机，不当成共用设置的改动
+        assert!(db::shared_get(&c2, SHARED_UID).is_none());
 
         assert!(only_pics(" ![图](att:x.png)  ![](att:y_1.webp) "));
         assert!(!only_pics("") && !only_pics("![](att:x.png) 说明") && !only_pics("![](https://a.com/x.png)") && !only_pics("[文件](att:x.pdf)"));
-    }
-
-    #[test]
-    fn pic_cat_follows_shared() {
-        let mut a = Settings { pic_cat: "ref".into(), pic_cat_all: true, ..Default::default() };
-        let mut b = Settings::default();
-        b.merge_shared(&a.shared());
-        assert_eq!((b.pic_cat.as_str(), b.pic_cat_all), ("ref", true));
-        // 删掉了放图片的分类：存的时候改成不分类，传过去也是
-        a.pic_cat = PIC_CAT.into();
-        a.note_cats.retain(|t| t.id != PIC_CAT);
-        a.fix_pic_cat();
-        b.merge_shared(&a.shared());
-        assert_eq!(b.pic_cat, "");
-        // 换成了别的分类又被删掉：同样不分类
-        a.pic_cat = "gone".into();
-        b.merge_shared(&a.shared());
-        assert_eq!(b.pic_cat, "");
-        // 那台电脑还没升级时存的：说放在「提醒附图」、分类里却没有，放回来
-        let mut stale = Settings::default();
-        stale.note_cats.retain(|t| t.id != PIC_CAT);
-        let mut d = Settings::default();
-        d.merge_shared(&stale.shared());
-        assert_eq!(d.pic_cat, PIC_CAT);
-        assert!(d.note_cats.iter().any(|t| t.id == PIC_CAT));
-        // 旧版本传来的：没有这两项，笔记分类里也没有「提醒附图」；保留自己的，「提醒附图」放回去
-        let mut c = Settings::default();
-        let mut old = Settings::default().shared();
-        old.pic_cat = None;
-        old.pic_cat_all = None;
-        old.note_cats.as_mut().unwrap().retain(|t| t.id != PIC_CAT);
-        c.merge_shared(&old);
-        assert_eq!(c.pic_cat, PIC_CAT);
-        assert!(c.note_cats.iter().any(|t| t.id == PIC_CAT));
     }
 
     #[test]

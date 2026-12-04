@@ -6,7 +6,7 @@ export const T = {
   running: (start: string) => `正在做 · ${start} 开始`,
   runDone: "完成",
   runDrop: "放下",
-  runDropTip: "不做了：停掉计时，回到普通提醒",
+  runDropTip: "不做了：停掉计时，回到普通待办",
   used: (used: string) => `用了 ${used}`,
   menu: {
     open: "打开叮咪",
@@ -37,7 +37,7 @@ export const T = {
   fold: "收起",
   unfold: "展开",
   moreRows: (n: number) => `还有 ${n} 条`,
-  noToday: "今天没有提醒",
+  noToday: "今天没有要做的事",
   noToread: (cat: string) => `没有${cat}的笔记`,
   blankNote: "空白笔记",
   done: "完成",
@@ -46,9 +46,9 @@ export const T = {
   // 输入框
   placeholder: "写一句，回车就记好",
   inputLabel: "写一句",
-  /** 回车：提醒 · 明天 9:00 */
+  /** 回车：待办 · 明天 9:00 */
   enter: "回车：",
-  asReminder: "提醒",
+  asReminder: "待办",
   asNote: "笔记",
   alsoNote: "顺便记一条笔记",
   toNotebook: "存进笔记本",
@@ -59,6 +59,12 @@ export const T = {
   saveFail: (why: string) => `没记下来：${why}。再按一次回车试试`,
   savedRem: (when: string, title: string, note: boolean) => `记好了：${when} ${title}${note ? "，也记了一条笔记" : ""}`,
   savedNote: (title: string) => `记好了，存进笔记本：${title}`,
+  savedTodo: (title: string) => `记好了，放进待办：${title}`,
+  /** 粘了图（需求-1.x 第 47.2 节）：地方小，不放小图 */
+  pics: (n: number) => `已粘 ${n} 张图`,
+  picsDrop: "不要了",
+  picsFull: (n: number) => `最多带 ${n} 张图`,
+  picOnly: "截图",
 
   // 移动位置
   moveHint: "按住拖到想放的地方",

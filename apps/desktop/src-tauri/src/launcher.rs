@@ -4,6 +4,8 @@
 //! 列表在后台线程里找（要用 COM），找好了放在内存里，变了就通知各个窗口（launcher-changed）。
 //! 图标缓存在数据文件夹的 icons 里，第二次找就很快。别名、放在桌面组件上的、自己加的、不显示的都在设置里
 //! （Settings.launcher，只属于这台电脑：每台电脑装的程序不一样）；用过几次记在 kv "launch_stats"。
+//!
+//! 「扫描的文件夹」（需求-1.x 第 47.3 节）：放绿色软件的文件夹，里面的程序和快捷方式往下找几层，一起放进列表（kind scan）。
 
 use crate::{db, AppState};
 use serde::{Deserialize, Serialize};
@@ -47,6 +49,20 @@ pub struct Config {
     pub hidden: Vec<String>,
     /// 关掉的来源：start 开始菜单 / store 商店应用 / desktop 桌面
     pub off: Vec<String>,
+    /// 扫描的文件夹（需求-1.x 第 47.3 节）：放绿色软件的，里面的程序往下找 DIR_DEPTH 层。只能加用户在对话框里选的（launcher_save 核对）
+    pub dirs: Vec<String>,
+}
+
+/// 一个扫描的文件夹找到了什么（设置里「看看找到了什么」）
+#[derive(Serialize, Clone, Debug, PartialEq, Default)]
+pub struct DirScan {
+    pub dir: String,
+    /// 文件夹还在（U 盘拔了、盘符变了时为 false，跳过不报错）
+    pub found: bool,
+    /// 收了的程序的名字（开始菜单里也有、只留开始菜单那个的也算，快捷框里一样搜得到）
+    pub got: Vec<String>,
+    /// 没收的文件名：卸载、安装、更新这类
+    pub skipped: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -82,12 +98,27 @@ const STALE: Duration = Duration::from_secs(5 * 60);
 const ICON_PX: i32 = 64;
 
 static ITEMS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
+static DIRS: Mutex<Vec<DirScan>> = Mutex::new(Vec::new());
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 static SCANNING: AtomicBool = AtomicBool::new(false);
 static AGAIN: AtomicBool = AtomicBool::new(false);
 
 pub fn items() -> Vec<Item> {
     ITEMS.lock().unwrap().clone()
+}
+
+/// 扫描的文件夹上一次找到了什么，顺序和设置里的一样
+pub fn dir_scans() -> Vec<DirScan> {
+    DIRS.lock().unwrap().clone()
+}
+
+/// 设置里点「重新找」：马上找一遍，找完才返回（正在找的话等它找完）
+pub fn scan_wait(app: &AppHandle) {
+    scan_now(app);
+    let t = Instant::now();
+    while (SCANNING.load(Ordering::SeqCst) || AGAIN.load(Ordering::SeqCst)) && t.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// 启动时找一遍，之后每半小时再找一遍
@@ -118,13 +149,22 @@ fn scan_now(app: &AppHandle) {
     }
     loop {
         let st = app.state::<AppState>();
-        let custom = st.settings.lock().unwrap().launcher.custom.clone();
-        let list = collect(&custom, &st.data_dir.join("icons"));
+        let (custom, dirs) = {
+            let s = st.settings.lock().unwrap();
+            (s.launcher.custom.clone(), s.launcher.dirs.clone())
+        };
+        let (list, scans) = collect(&custom, &dirs, &st.data_dir.join("icons"));
         let changed = {
             let mut cur = ITEMS.lock().unwrap();
             let changed = *cur != list;
             *cur = list;
             changed
+        };
+        let changed = {
+            let mut cur = DIRS.lock().unwrap();
+            let more = *cur != scans;
+            *cur = scans;
+            changed || more
         };
         *LAST.lock().unwrap() = Some(Instant::now());
         if changed {
@@ -144,13 +184,99 @@ pub fn rescan(app: &AppHandle) {
     scan(app);
 }
 
-fn collect(custom: &[Custom], icons: &Path) -> Vec<Item> {
+fn collect(custom: &[Custom], dirs: &[String], icons: &Path) -> (Vec<Item>, Vec<DirScan>) {
     let _ = std::fs::create_dir_all(icons);
-    let mut list = shell::scan(icons);
+    let (mut list, scans) = shell::scan(icons, dirs);
     for c in custom {
         list.push(shell::custom(c, icons));
     }
-    list
+    (list, scans)
+}
+
+// ---------- 扫描的文件夹 ----------
+
+/// 往下找几层子文件夹（选的那个文件夹本身不算）
+const DIR_DEPTH: usize = 3;
+/// 一个扫描的文件夹最多看多少个文件、收多少个：不小心选了整个盘也不会卡住
+const DIR_MAX_SEEN: usize = 20_000;
+const DIR_MAX_FILES: usize = 500;
+
+/// 扫描的文件夹里不收的：卸载（unins…、uninstall）、安装（setup…、install…、vcredist）、更新（…update…、…upgrade…）、
+/// 崩溃上报（crashreport、crashpad），加上 is_junk 那些（帮助、说明……）。看的是文件名（不带扩展名）
+pub fn skip_name(stem: &str) -> bool {
+    const START: [&str; 5] = ["unins", "setup", "install", "vcredist", "vc_redist"];
+    const HAS: [&str; 8] = ["uninstall", "update", "upgrade", "crashreport", "crashpad", "安装", "更新", "升级"];
+    let s = stem.trim().to_lowercase();
+    START.iter().any(|w| s.starts_with(w)) || HAS.iter().any(|w| s.contains(w)) || is_junk(&s, "")
+}
+
+/// 一个扫描的文件夹里找到的程序（.exe）和快捷方式（.lnk），没收的文件名另列
+#[derive(Default, Debug)]
+pub struct Walked {
+    pub files: Vec<std::path::PathBuf>,
+    pub skipped: Vec<String>,
+}
+
+/// 从 root 往下找 DIR_DEPTH 层。子文件夹里已经有程序（.exe）了，就不再往它下面找（多半是这个程序自己的零件，
+/// 比如 PotPlayer\Module\…）；选的那个文件夹本身不算这条。隐藏的、系统的、链接过去的文件夹不进
+pub fn walk(root: &Path) -> Walked {
+    let mut out = Walked::default();
+    let mut seen = 0;
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+        let (mut subs, mut has_prog) = (Vec::new(), false);
+        for e in entries {
+            seen += 1;
+            if seen > DIR_MAX_SEEN {
+                return out;
+            }
+            // DirEntry 的 metadata 不跟着链接走：链接（junction）不当成文件夹，不会绕圈
+            let Ok(m) = e.metadata() else { continue };
+            if hidden(&m) || m.file_type().is_symlink() {
+                continue;
+            }
+            let p = e.path();
+            if m.is_dir() {
+                if depth < DIR_DEPTH {
+                    subs.push(p);
+                }
+                continue;
+            }
+            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if ext != "exe" && ext != "lnk" {
+                continue;
+            }
+            let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            if skip_name(&stem) {
+                out.skipped.push(e.file_name().to_string_lossy().into_owned());
+                continue;
+            }
+            // 只有快捷方式的文件夹还是「放东西的文件夹」，接着往下找
+            has_prog |= ext == "exe";
+            out.files.push(p);
+            if out.files.len() >= DIR_MAX_FILES {
+                return out;
+            }
+        }
+        if depth == 0 || !has_prog {
+            queue.extend(subs.into_iter().map(|s| (s, depth + 1)));
+        }
+    }
+    out
+}
+
+/// 程序自己写的名字（版本信息里的「文件说明」）太短、太长、只是一个 exe 文件名的，用文件名
+pub fn scan_name(desc: &str, stem: &str) -> String {
+    let d = desc.trim();
+    let n = d.chars().count();
+    if (2..=40).contains(&n) && !d.to_lowercase().ends_with(".exe") {
+        d.to_string()
+    } else {
+        stem.to_string()
+    }
 }
 
 // ---------- 名字 ----------
@@ -243,7 +369,8 @@ pub fn open(app: &AppHandle, id: &str, how: &str, query: Option<&str>) -> Result
     let own = id.split_once(':').map_or("", |(_, rest)| rest);
     match how {
         "dir" => {
-            let at = if it.path.is_empty() || it.kind == "link" { own } else { it.path.as_str() };
+            // 扫描的文件夹里的快捷方式：选中快捷方式本身（在那个文件夹里），不跳到它指向的地方
+            let at = if it.path.is_empty() || it.kind == "link" || it.kind == "scan" { own } else { it.path.as_str() };
             if it.kind == "link" || it.kind == "store" || !Path::new(at).exists() {
                 return Err("不知道它在哪个文件夹".into());
             }
@@ -260,6 +387,8 @@ pub fn open(app: &AppHandle, id: &str, how: &str, query: Option<&str>) -> Result
         }
         _ => match it.kind {
             "app" | "store" => shell::run(&format!("shell:AppsFolder\\{own}"), None)?,
+            // 扫描的文件夹里的：程序直接打开；快捷方式打开快捷方式本身（带着里面写的参数）
+            "scan" => shell::run(own, None)?,
             "desk" => shell::run(own, None)?,
             _ if it.id.starts_with("desk:") => shell::run(own, None)?,
             _ => {
@@ -341,7 +470,7 @@ fn hidden(_: &std::fs::Metadata) -> bool {
 
 #[cfg(windows)]
 mod shell {
-    use super::{is_junk, pinyin, Custom, Item, ICON_PX};
+    use super::{is_junk, pinyin, scan_name, walk, Custom, DirScan, Item, ICON_PX};
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet};
@@ -351,7 +480,7 @@ mod shell {
     use windows::Win32::Graphics::Gdi::{
         DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
-    use windows::Win32::Storage::EnhancedStorage::{PKEY_Link_Arguments, PKEY_Link_TargetParsingPath};
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_FileDescription, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
@@ -423,7 +552,7 @@ mod shell {
         String::new()
     }
 
-    pub fn scan(icons: &Path) -> Vec<Item> {
+    pub fn scan(icons: &Path, dirs: &[String]) -> (Vec<Item>, Vec<DirScan>) {
         let _com = Com::init();
         let used = usage();
         let mut list = apps(icons, &used);
@@ -435,7 +564,61 @@ mod shell {
                 list.push(d);
             }
         }
-        list
+        let mut taken: HashSet<String> = list.iter().filter(|i| !i.path.is_empty()).map(|i| i.path.to_lowercase()).collect();
+        let mut scans = Vec::new();
+        for dir in dirs {
+            let (items, sc) = scan_dir(dir, icons, &used, &mut taken);
+            list.extend(items);
+            scans.push(sc);
+        }
+        (list, scans)
+    }
+
+    /// 一个扫描的文件夹。和开始菜单、桌面上指向同一个程序的只留那边的（名字照样算「收了的」，快捷框里搜得到）；
+    /// 几个扫描的文件夹里重复的只留第一个
+    fn scan_dir(dir: &str, icons: &Path, used: &HashMap<String, u32>, taken: &mut HashSet<String>) -> (Vec<Item>, DirScan) {
+        let mut sc = DirScan { dir: dir.to_string(), found: Path::new(dir).is_dir(), ..Default::default() };
+        let mut out = Vec::new();
+        if !sc.found {
+            return (out, sc);
+        }
+        let w = walk(Path::new(dir));
+        sc.skipped = w.skipped;
+        for p in w.files {
+            let full = p.to_string_lossy().into_owned();
+            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let lnk = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            let Some(it) = item_at(&full) else { continue };
+            let (path, name) = if lnk {
+                let to = target(&it);
+                (if to.is_empty() { full.clone() } else { to }, stem)
+            } else {
+                // SAFETY: 属性键是系统定义的常量
+                let desc = it.cast::<IShellItem2>().ok().and_then(|i| unsafe { i.GetString(&PKEY_FileDescription) }.ok()).map(take).unwrap_or_default();
+                (full.clone(), scan_name(&desc, &stem))
+            };
+            let key = path.to_lowercase();
+            if !taken.insert(key.clone()) {
+                if !sc.got.contains(&name) {
+                    sc.got.push(name);
+                }
+                continue;
+            }
+            sc.got.push(name.clone());
+            let id = format!("dir:{full}");
+            out.push(Item {
+                runs: used.get(&key).copied().unwrap_or(0),
+                icon: icon(&it, icons, &id),
+                kind: "scan",
+                pys: pinyin(&name),
+                id,
+                name,
+                path,
+                junk: false,
+                missing: false,
+            });
+        }
+        (out, sc)
     }
 
     /// 开始菜单（所有用户的和自己的）、微软商店应用：都在"应用"这个虚拟文件夹里
@@ -795,10 +978,10 @@ mod shell {
 
 #[cfg(not(windows))]
 mod shell {
-    use super::{Custom, Item};
+    use super::{Custom, DirScan, Item};
     use std::path::Path;
-    pub fn scan(_: &Path) -> Vec<Item> {
-        Vec::new()
+    pub fn scan(_: &Path, dirs: &[String]) -> (Vec<Item>, Vec<DirScan>) {
+        (Vec::new(), dirs.iter().map(|d| DirScan { dir: d.clone(), found: Path::new(d).is_dir(), ..Default::default() }).collect())
     }
     pub fn custom(c: &Custom, _: &Path) -> Item {
         Item { id: format!("path:{}", c.target), name: c.name.clone(), kind: "file", path: c.target.clone(), pys: Vec::new(), icon: String::new(), junk: false, missing: true, runs: 0 }
@@ -855,6 +1038,58 @@ mod tests {
     }
 
     #[test]
+    fn scan_skip_names() {
+        for n in ["unins000", "Uninstall", "uninst", "setup", "Setup_x64", "installer", "vc_redist.x64", "Update", "AutoUpdater", "upgrade", "CrashReporter", "crashpad_handler", "卸载", "在线更新", "安装程序"] {
+            assert!(skip_name(n), "{n} 应该不收");
+        }
+        for n in ["Snipaste", "Everything", "PotPlayerMini64", "7zFM", "Notepad3", "ScreenToGif", "WizTree64", "微信"] {
+            assert!(!skip_name(n), "{n} 应该收");
+        }
+    }
+
+    #[test]
+    fn scan_names() {
+        assert_eq!(scan_name("Snipaste", "Snipaste"), "Snipaste");
+        assert_eq!(scan_name("PotPlayer", "PotPlayerMini64"), "PotPlayer");
+        assert_eq!(scan_name("", "WizTree64"), "WizTree64");
+        assert_eq!(scan_name(" x ", "abc"), "abc");
+        assert_eq!(scan_name("abc.exe", "abc"), "abc");
+        assert_eq!(scan_name(&"长".repeat(41), "abc"), "abc");
+    }
+
+    #[test]
+    fn walk_scan_dir() {
+        let root = std::env::temp_dir().join(format!("dingmi-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        };
+        mk("Top.exe");
+        mk("readme.txt");
+        mk("Snipaste/Snipaste.exe");
+        mk("Snipaste/unins000.exe");
+        // 已经找到 Snipaste.exe，它下面的零件不收
+        mk("Snipaste/plugins/helper.exe");
+        // 没有程序的文件夹接着往下找：工具/网络/抓包 是第 3 层，再下面一层不找
+        mk("工具/网络/抓包/Fiddler.exe");
+        mk("工具/网络/抓包/更深/Deep.exe");
+        mk("工具/Shortcut.lnk");
+        mk("工具/setup.exe");
+        let w = walk(&root);
+        let mut got: Vec<String> = w.files.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        got.sort();
+        assert_eq!(got, ["Snipaste/Snipaste.exe", "Top.exe", "工具/Shortcut.lnk", "工具/网络/抓包/Fiddler.exe"]);
+        let mut sk = w.skipped.clone();
+        sk.sort();
+        assert_eq!(sk, ["setup.exe", "unins000.exe"]);
+        // 文件夹不在了：什么都没有，不出错
+        assert!(walk(&root.join("没有这个")).files.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn peek_lists_newest_first() {
         let dir = std::env::temp_dir().join(format!("dingmi-peek-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -878,12 +1113,18 @@ mod scan_tests {
         let dir = std::env::temp_dir().join("dingmi-icons-test");
         for round in 0..2 {
             let t = std::time::Instant::now();
-            let list = super::collect(&[], &dir);
+            let (list, _) = super::collect(&[], &[], &dir);
             let icons = list.iter().filter(|i| !i.icon.is_empty()).count();
             println!("round {round}: {} items, {icons} icons, {:?}", list.len(), t.elapsed());
         }
-        for i in super::collect(&[], &dir) {
+        // 扫描的文件夹：DINGMI_SCAN_DIR=D:\绿色软件 cargo test --lib real_scan -- --ignored --nocapture
+        let dirs: Vec<String> = std::env::var("DINGMI_SCAN_DIR").into_iter().collect();
+        let (list, scans) = super::collect(&[], &dirs, &dir);
+        for i in list {
             println!("{:5} {:5} {:4} {} | {} | {}", i.kind, if i.junk { "junk" } else { "" }, i.runs, i.name, i.id, i.path);
+        }
+        for s in scans {
+            println!("扫描 {}：found={} 收了 {:?} 没收 {:?}", s.dir, s.found, s.got, s.skipped);
         }
     }
 }

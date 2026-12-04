@@ -9,13 +9,13 @@ import { detailText, fileSize, highlight, renderMd, setFileInfo, setTodo, snippe
 import { captureDrafts, tableClick, tableInput, tableKey, tableStates, type TableCtx } from "@shared/tables";
 import { STYLES, TEXT, type StyleId } from "@shared/text";
 import { ago, copyText, durText, esc, isRunning, noteCatAll, noteCatChips, noteCatDef, noteCatList, noteCatPath, repeatLabel, runMs, setNoteCats, setTags, tagChips, tagColor, tagHtml, weekdayCn } from "@shared/util";
-import { readRepeatExtras, REPEAT_KINDS, repeatExtrasHtml, showRepeatExtras } from "@shared/repeat-edit";
+import { bindMonthGrid, monthGridHtml, pickedMonthdays, readMonthly, readRepeatExtras, REPEAT_KINDS, repeatExtrasHtml, showRepeatExtras } from "@shared/repeat-edit";
 import { hasTime, parseLocal } from "../desktop/ui/lib/parse";
 import { fileAad, fromB64, open, seal, sealInbox, unlockBox1 } from "./crypto";
 import { hitToReminder, hitWhen, reminderHits, type ParsedReminder } from "./hit";
 import {
-  blankReminder, cleanFileName, complete, dayStr, DEFAULT_NOTE_CATS, DEFAULT_TAGS, PIC_CAT, extFor, fireAt, fmtMin, isRecurring, isUndated, NO_DATE, MAX_ATTACHMENT, normalize, overLimit, noteTitle, nowSec, parseDT, toggleTodoLine,
-  undoComplete, uuidv7, type Limits, type Payload, type Repeat, type SAttachment, type SNote, type SShared, type SReminder, type TagDef,
+  blankReminder, cleanFileName, complete, dayStr, DEFAULT_NOTE_CATS, DEFAULT_TAGS, extFor, fireAt, fmtMin, isRecurring, isUndated, NO_DATE, MAX_ATTACHMENT, normalize, overLimit, noteTitle, nowSec, parseDT, toggleTodoLine,
+  undoComplete, uuidv7, type Limits, type Payload, type Repeat, type SAttachment, type SNote, type SOtp, type SShared, type SReminder, type TagDef,
 } from "./model";
 import { getStyle, isDark, mascotOn, onLookChange, setStyle } from "./look";
 import { Engine, ls, wipe } from "./sync";
@@ -23,8 +23,10 @@ import { browserPlace, forgetMaster, loadMaster, saveMaster } from "./keystore";
 import { cleanUrl, parseHash, readPairing } from "./pair";
 import { cleanCode, phoneWords, sealKey, withSpaceKey } from "./join";
 import { T } from "./text";
+import { base32Decode, cleanSecret, parseOtpauth, totp } from "./otp";
+import { fmtCode, OTP_SOON_MS, otpHit, otpQuickOrder, otpRing, otpTile } from "@shared/otp";
 
-type View = "today" | "reminders" | "notes" | "me";
+type View = "today" | "reminders" | "notes" | "otp" | "me";
 type RepeatArg = Parameters<typeof repeatLabel>[0];
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string, r: ParentNode = document) => r.querySelector(s) as T;
@@ -74,6 +76,8 @@ const savedView = ls.get("view");
 const S = {
   view: (savedView === "more" ? "me" : (savedView as View)) || "today",
   q: "",
+  /** 2FA 页的搜索 */
+  oq: "",
   /** 提醒按什么看：todo 还没做的 / cycle 周期 / done 做完的 / 分类 id */
   rFilter: "todo",
   /** 笔记按哪个分类看："all" 全部，"none" 没分类的 */
@@ -133,7 +137,7 @@ function parseWhen(s: string): { due: string; allday: boolean; repeat: Repeat } 
   const r = it.repeat;
   // 「明天提醒我」这类本地规则当成 9 点弹的，在这一栏里也算只有日期：没写钟点就不填时间
   const allday = it.allday || (!isRecurring(r) && !it.guess && !/\d\s*[:：点时]|[点时]\s*$|早|晚|上午|中午|下午|凌晨|傍晚|夜|分钟|小时|钟头|一会|待会|等会/.test(s));
-  return { due: it.due, allday, repeat: { kind: r.kind, days: [...r.days], monthday: r.monthday, every: r.every, month: r.month ?? 0, nth: r.nth ?? 0 } };
+  return { due: it.due, allday, repeat: { kind: r.kind, days: [...r.days], monthday: r.monthday, every: r.every, month: r.month ?? 0, nth: r.nth ?? 0, ...(r.monthdays?.length ? { monthdays: [...r.monthdays] } : {}) } };
 }
 
 // ---------- 小工具 ----------
@@ -267,6 +271,7 @@ function of(k: "note"): SNote[];
 function of(k: "attachment"): SAttachment[];
 function of(k: "shared"): SShared[];
 function of(k: "device"): { uid: string; name?: string }[];
+function of(k: "otp"): SOtp[];
 function of(k: Payload["k"]): unknown[] {
   return [...(S.engine?.items.values() ?? [])].filter((x) => x.p.k === k).map((x) => x.p.d);
 }
@@ -281,6 +286,165 @@ const findR = (uid: string) => reminders().find((r) => r.uid === uid);
 const findN = (uid: string) => notes().find((n) => n.uid === uid);
 const saveR = (d: SReminder) => E().save({ k: "reminder", d: { ...d, updated_at: nowSec() } });
 const saveN = (d: SNote) => E().save({ k: "note", d: { ...d, updated_at: nowSec() } });
+const saveO = (d: SOtp) => E().save({ k: "otp", d: { ...d, updated_at: nowSec() } });
+
+// ---------- 2FA（需求-1.x 第 46 节）：手机上自己算验证码（otp.ts），点一下复制 ----------
+
+const otpItems = () => of("otp").filter((o) => !o.deleted_at && !o.purged);
+/** 这台手机上最近复制过的时间（只记在手机上，最近用过的排前面） */
+function otpUsed(): Record<string, string> {
+  try {
+    return JSON.parse(ls.get("otp-used") ?? "{}");
+  } catch {
+    return {};
+  }
+}
+const otpSorted = () => {
+  const used = otpUsed();
+  return otpQuickOrder(otpItems().map((o) => ({ ...o, used_at: used[o.uid] ?? null })));
+};
+/** 算好的验证码（复制要在点的那一下同步写进剪贴板，iPhone 上等不了现算） */
+const otpCodes = new Map<string, { step: number; code: string; next: string }>();
+const otpStep = (o: SOtp, ms = Date.now()) => Math.floor(ms / 1000 / (o.period || 30));
+const otpLeftMs = (o: SOtp, ms = Date.now()) => (o.period || 30) * 1000 - (ms % ((o.period || 30) * 1000));
+
+/** 把这一步还没算的验证码算上，算好了填进页面 */
+async function fillOtpCodes() {
+  const now = Date.now();
+  for (const o of otpItems()) {
+    const step = otpStep(o, now);
+    if (otpCodes.get(o.uid)?.step === step) continue;
+    const [code, next] = await Promise.all([totp(o, now), totp(o, now + (o.period || 30) * 1000)]);
+    otpCodes.set(o.uid, { step, code, next });
+  }
+  paintOtpCodes();
+}
+
+/** 每行的验证码和倒计时圈（不整页重画） */
+function paintOtpCodes() {
+  for (const el of $$("[data-otp]")) {
+    const o = otpItems().find((x) => x.uid === el.dataset.otp);
+    if (!o) continue;
+    const left = otpLeftMs(o);
+    const c = otpCodes.get(o.uid);
+    const code = $(".code", el);
+    if (code) {
+      code.textContent = c ? fmtCode(c.code) : "··· ···";
+      code.classList.toggle("soon", left <= OTP_SOON_MS);
+    }
+    const rg = $("[data-rg]", el);
+    if (rg) rg.innerHTML = otpRing(left, o.period || 30, 26);
+  }
+}
+
+setInterval(() => {
+  if (S.view !== "otp" || !S.engine) return;
+  if (otpItems().some((o) => otpCodes.get(o.uid)?.step !== otpStep(o))) void fillOtpCodes();
+  else paintOtpCodes();
+}, 1000);
+
+function otpList() {
+  const q = S.oq.trim();
+  const all = otpSorted();
+  const list = q ? all.filter((o) => otpHit(o, q)) : all;
+  if (!all.length) return empty("normal", T.otpEmpty, T.otpEmptySub);
+  if (!list.length) return empty("normal", T.otpNoHit(q));
+  return `<div class="card otps">${list
+    .map((o) => {
+      const left = otpLeftMs(o);
+      const c = otpCodes.get(o.uid);
+      return `<div class="po" data-otp="${esc(o.uid)}">${otpTile(o.name, "lg")}<span class="m"><b>${esc(o.name)}${o.pinned ? icon("pin") : ""}</b><small>${esc(o.acct)}</small></span>
+        <span class="code${left <= OTP_SOON_MS ? " soon" : ""}">${c ? fmtCode(c.code) : "··· ···"}</span><span class="rg" data-rg>${otpRing(left, o.period || 30, 26)}</span>
+        ${ibtn("ellipsis", T.otpMore, `data-otpmore="${esc(o.uid)}"`)}</div>`;
+    })
+    .join("")}</div>`;
+}
+
+function viewOtp() {
+  const n = otpItems().length;
+  queueMicrotask(() => void fillOtpCodes());
+  return `${top(T.otp, n ? T.otpCount(n) : "", ibtn("plus", T.otpAdd, 'data-act="otp-add"'))}
+    <main class="pb">${banners()}
+    ${n > 5 ? `<label class="srch">${icon("search")}<input id="oq" type="search" value="${esc(S.oq)}" placeholder="${T.otpSearch}" aria-label="${T.otpSearch}" autocomplete="off" enterkeyhint="search"></label>` : ""}
+    <div id="ol">${otpList()}</div></main>`;
+}
+
+/** 点一下复制：用算好的（在点的那一下写进剪贴板） */
+function copyOtp(uid: string) {
+  const o = otpItems().find((x) => x.uid === uid);
+  const c = o && otpCodes.get(uid);
+  if (!o || !c?.code || c.step !== otpStep(o)) return void fillOtpCodes();
+  copyText(c.code).then(
+    () => {
+      const used = otpUsed();
+      used[uid] = nowSec();
+      ls.set("otp-used", JSON.stringify(used));
+      toast(T.otpCopied(o.name));
+    },
+    () => toast(T.otpCopyFail),
+  );
+}
+
+/** 手机上加 2FA：粘 otpauth:// 链接，或者手填名字和密钥（扫码、截图在电脑上） */
+function openOtpAdd() {
+  const s = sheet(`<h4>${T.otpAdd}</h4>
+    <label class="fld">${T.otpUri}<input class="field" id="oa-uri" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="otpauth://totp/…"></label>
+    <p class="lead">${T.otpOr}</p>
+    <label class="fld">${T.otpName}<input class="field" id="oa-name" maxlength="40" placeholder="${T.otpNamePh}"></label>
+    <label class="fld">${T.otpAcct}<input class="field" id="oa-acct" maxlength="80" placeholder="${T.otpAcctPh}" autocapitalize="off"></label>
+    <label class="fld">${T.otpSecret}<input class="field" id="oa-secret" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="${T.otpSecretPh}"></label>
+    <p class="otp-note">${T.otpPcOnly}</p><p class="otp-err" id="oa-err" role="status"></p>
+    <button class="btn pri full" data-act="oa-save">${T.otpAddGo}</button>`);
+  s.addEventListener("click", async (e) => {
+    if (!(e.target as HTMLElement).closest('[data-act="oa-save"]')) return;
+    const v = (id: string) => $<HTMLInputElement>(id, s).value.trim();
+    const err = (m: string) => void ($("#oa-err", s).textContent = m);
+    let p: { name: string; acct: string; secret: string; digits: number; period: number; algo: string };
+    if (v("#oa-uri")) {
+      const r = parseOtpauth(v("#oa-uri"));
+      if (typeof r === "string") return err(r);
+      p = r;
+    } else {
+      const secret = cleanSecret(v("#oa-secret"));
+      if (!secret || (base32Decode(secret)?.length ?? 0) < 8) return err(T.otpBadSecret);
+      if (!v("#oa-name")) return err(T.otpNeedName);
+      p = { name: v("#oa-name"), acct: v("#oa-acct"), secret, digits: 6, period: 30, algo: "SHA1" };
+    }
+    if (otpItems().some((o) => o.secret === p.secret)) return err(T.otpExists);
+    const now = nowSec();
+    const pos = Math.max(-1, ...of("otp").map((o) => o.pos)) + 1;
+    await saveO({ uid: uuidv7(), ...p, name: p.name.slice(0, 40), acct: p.acct.slice(0, 80), pinned: false, pos, created_at: now, updated_at: now, deleted_at: null, purged: false });
+    await popLayer();
+    toast(T.otpAdded(p.name));
+  });
+}
+
+/** ⋯：改名、置顶、删除（删掉的在电脑上的回收站里） */
+function openOtpMore(uid: string) {
+  const o = otpItems().find((x) => x.uid === uid);
+  if (!o) return;
+  const s = sheet(`<h4>${esc(o.name)}</h4>
+    <label class="fld">${T.otpName}<input class="field" id="om-name" maxlength="40" value="${esc(o.name)}"></label>
+    <label class="fld">${T.otpAcct}<input class="field" id="om-acct" maxlength="80" value="${esc(o.acct)}" autocapitalize="off"></label>
+    <button class="btn pri full" data-act="om-save">${T.otpSave}</button>
+    <div class="otp-row2"><button class="btn full" data-act="om-pin">${o.pinned ? T.otpUnpin : T.otpPin}</button><button class="btn full otp-del" data-act="om-del">${T.otpDel}</button></div>`);
+  s.addEventListener("click", async (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>("[data-act]");
+    const cur = otpItems().find((x) => x.uid === uid);
+    if (!b || !cur) return;
+    if (b.dataset.act === "om-save") {
+      const name = $<HTMLInputElement>("#om-name", s).value.trim().slice(0, 40);
+      if (!name) return;
+      await saveO({ ...cur, name, acct: $<HTMLInputElement>("#om-acct", s).value.trim().slice(0, 80) });
+    } else if (b.dataset.act === "om-pin") await saveO({ ...cur, pinned: !cur.pinned });
+    else if (b.dataset.act === "om-del") {
+      if (!sure(b)) return;
+      await saveO({ ...cur, deleted_at: nowSec() });
+      toast(T.otpDeleted(cur.name));
+    } else return;
+    await popLayer();
+  });
+}
 
 /** 分类在共用设置里（电脑上「设置 → 分类」改的），没同步过来时用默认的 */
 function sharedList(field: "tags" | "note_cats", fallback: TagDef[]): TagDef[] {
@@ -294,28 +458,8 @@ function sharedList(field: "tags" | "note_cats", fallback: TagDef[]): TagDef[] {
 }
 const currentTags = () => sharedList("tags", DEFAULT_TAGS);
 
-/** 共用设置里提醒的图片放哪、「全部」里显不显示（需求-1.x 第 45 节）；1.0.12 及以前的电脑传来的没有，按默认：「提醒附图」、不显示 */
-function picSetting(): { cat: string; all: boolean } {
-  try {
-    const s = of("shared").find((x) => x.uid === "settings");
-    const v = s ? JSON.parse(s.value) : {};
-    return { cat: typeof v.pic_cat === "string" ? v.pic_cat : PIC_CAT, all: v.pic_cat_all === true };
-  } catch {
-    return { cat: PIC_CAT, all: false };
-  }
-}
-
-/** 笔记分类。电脑刚升级、还没把「提醒附图」传过来时补上（和电脑上一样），不然那些笔记看着像没分类 */
-function currentNoteCats() {
-  const list = sharedList("note_cats", DEFAULT_NOTE_CATS);
-  return picSetting().cat === PIC_CAT && !list.some((t) => t.id === PIC_CAT) ? [...list, DEFAULT_NOTE_CATS.find((t) => t.id === PIC_CAT)!] : list;
-}
-
-/** 「全部」里不显示的分类 */
-const hiddenCat = () => {
-  const p = picSetting();
-  return !p.all && p.cat && noteCatDef(p.cat) ? p.cat : null;
-};
+/** 笔记分类（1.0.15 起没有「提醒附图」了：图片挂在待办上，需求-1.x 第 47.1 节） */
+const currentNoteCats = () => sharedList("note_cats", DEFAULT_NOTE_CATS);
 
 function todayData() {
   const tk = dayStr(new Date());
@@ -348,9 +492,13 @@ function render() {
     $("#nl").innerHTML = noteList();
     return;
   }
+  if (typing === "oq" && S.view === "otp") {
+    $("#ol").innerHTML = otpList();
+    return;
+  }
   renderLater = false;
   const capText = ($("#cap") as HTMLTextAreaElement | null)?.value ?? "";
-  const views: Record<View, () => string> = { today: viewToday, reminders: viewReminders, notes: viewNotes, me: viewMe };
+  const views: Record<View, () => string> = { today: viewToday, reminders: viewReminders, notes: viewNotes, otp: viewOtp, me: viewMe };
   app.innerHTML = `${views[S.view]()}${tabs()}`;
   const cap = $("#cap") as HTMLTextAreaElement | null;
   if (cap) {
@@ -370,6 +518,7 @@ const TABS: [View, IconName][] = [
   ["today", "sun"],
   ["reminders", "bell"],
   ["notes", "notebook-pen"],
+  ["otp", "shield-check"],
   ["me", "user-round"],
 ];
 
@@ -400,6 +549,13 @@ function banners() {
 }
 const banner = (b: string, text: string, extra = "") => `<div class="banner err" role="alert">${icon("cloud-off")}<div><b>${esc(b)}</b>${esc(text)}</div>${extra}</div>`;
 
+/** 待办自己带的图片（电脑端 1.0.15 加的，需求-1.x 第 47.1 节）：挂在这条待办上、没删的，按加的先后 */
+function remPics(r: SReminder): SAttachment[] {
+  return of("attachment")
+    .filter((a) => a.reminder_uid === r.uid && !a.purged && a.mime.startsWith("image/"))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
 /** 一条提醒。short：分组已经写了哪天，时间只写钟点 */
 function remRow(r: SReminder, o: { done?: boolean; short?: boolean } = {}) {
   const f = fireAt(r);
@@ -415,7 +571,8 @@ function remRow(r: SReminder, o: { done?: boolean; short?: boolean } = {}) {
   const time = o.done
     ? isUndated(r) ? T.doneAt("").trim() : T.doneAt(whenText(r.completed_at ?? r.last_done_at ?? f))
     : running ? T.running(durText(runMs(r) / 1000)) : isUndated(r) ? "" : r.allday ? day() : o.short ? f.slice(11, 16) : whenText(f);
-  const sub = [detailText(r.detail), subsLabel(r.detail) && T.subs(subsLabel(r.detail)), !o.done && !running && r.snooze_count ? T.snoozed(r.snooze_count) : "", o.done && r.used_sec ? T.used(durText(r.used_sec)) : ""]
+  const pics = remPics(r).length;
+  const sub = [detailText(r.detail), subsLabel(r.detail) && T.subs(subsLabel(r.detail)), pics && T.picsN(pics), !o.done && !running && r.snooze_count ? T.snoozed(r.snooze_count) : "", o.done && r.used_sec ? T.used(durText(r.used_sec)) : ""]
     .filter(Boolean)
     .join(" · ");
   const tags = [
@@ -449,10 +606,10 @@ function viewReminders() {
   const active = reminders().filter((r) => !r.done);
   const doneList = reminders().filter((r) => r.done);
   const match = (r: SReminder, t: string) => r.tag === t || (t === "cycle" && isRecurring(r.repeat));
-  if (!["todo", "undated", "cycle", "done"].includes(S.rFilter) && !currentTags().some((t) => t.id === S.rFilter)) S.rFilter = "todo";
+  // 「没定时间」不再单独一栏，放在「还没做的」最下面（需求-1.x 第 47.2 节）
+  if (!["todo", "cycle", "done"].includes(S.rFilter) && !currentTags().some((t) => t.id === S.rFilter)) S.rFilter = "todo";
   const chips: [string, string, string][] = [
     ["todo", T.rfTodo, ""],
-    ["undated", T.rfUndated, ""],
     ["cycle", T.rfCycle, ""],
     ["done", T.rfDone, ""],
     ...tagsInUse(active).map((t) => [t.id, t.name, tagColor(t.color)] as [string, string, string]),
@@ -461,9 +618,6 @@ function viewReminders() {
   if (S.rFilter === "done") {
     const list = doneList.sort((a, b) => (b.completed_at ?? "").localeCompare(a.completed_at ?? "")).slice(0, 200);
     body = list.length ? `<div class="card">${list.map((r) => remRow(r, { done: true })).join("")}</div>` : empty("normal", T.doneEmpty);
-  } else if (S.rFilter === "undated") {
-    const list = active.filter(isUndated).sort((a, b) => a.created_at.localeCompare(b.created_at));
-    body = list.length ? `<div class="card">${list.map((r) => remRow(r)).join("")}</div>` : "";
   } else if (S.rFilter === "cycle") {
     const list = active.filter((r) => isRecurring(r.repeat)).sort(byFire);
     body = group(T.grpCycle, list.map((r) => remRow(r)).join(""));
@@ -487,8 +641,8 @@ function viewReminders() {
       buckets[late ? 0 : n === 0 ? 1 : n === 1 ? 2 : n <= toSunday ? 3 : 4][1].push(r);
     }
     body = buckets.map(([t, rs, short]) => group(t, rs.map((r) => remRow(r, { short })).join(""))).join("");
-    // 按分类看时，这个分类里的待办放最后（「还没做的」不放，待办有自己那一栏）
-    if (S.rFilter !== "todo") body += group(T.rfUndated, inTag.filter(isUndated).map((r) => remRow(r)).join(""));
+    // 没定时间的放最后（先记的在前）
+    body += group(T.rfUndated, inTag.filter(isUndated).sort((a, b) => a.created_at.localeCompare(b.created_at)).map((r) => remRow(r)).join(""));
   }
   if (!body) body = empty("normal", T.remEmpty, T.remEmptySub);
   return `${top(T.reminders, "", ibtn("plus", T.newReminder, 'data-act="new-rem"'))}
@@ -522,11 +676,10 @@ function noteCatRow() {
     ...(none && none < all.length ? [["none", T.noCat, ""] as [string, string, string]] : []),
   ];
   if (items.length < 2) return "";
-  const hide = hiddenCat();
   return `<div class="chips">${items
     .map(
       ([id, name, color]) =>
-        `<button class="chip${color ? " tagged" : ""}" data-nc="${esc(id)}" ${color ? `style="${color}"` : ""} aria-pressed="${S.nCat === id}">${esc(name)}${id === hide ? `<small>${all.filter((n) => n.tag === id).length}</small>` : ""}</button>`,
+        `<button class="chip${color ? " tagged" : ""}" data-nc="${esc(id)}" ${color ? `style="${color}"` : ""} aria-pressed="${S.nCat === id}">${esc(name)}</button>`,
     )
     .join("")}</div>`;
 }
@@ -534,13 +687,9 @@ function noteCatRow() {
 function noteList() {
   const q = S.q.trim();
   const ql = q.toLowerCase();
-  // 「全部」里不显示提醒附图（搜的时候照样搜得到），最后说一声还有几篇
-  const hide = !q && S.nCat === "all" ? hiddenCat() : null;
-  const hidden = hide ? notes().filter((n) => n.tag === hide).length : 0;
-  const more = hidden ? `<p class="nbhid">${esc(T.picHidden(hidden, noteCatDef(hide)!.name))}<button class="lnk" data-nc="${esc(hide!)}">${T.picSee}</button></p>` : "";
   // 选了文件夹：连下面几层一起（需求-1.x 第 45.3 节）
   const inFolder = S.nCat === "all" || S.nCat === "none" ? [] : noteCatAll(S.nCat);
-  const all = notes().filter((n) => (S.nCat === "all" ? n.tag !== hide : S.nCat === "none" ? !noteCatDef(n.tag) : !!n.tag && inFolder.includes(n.tag)));
+  const all = notes().filter((n) => (S.nCat === "all" ? true : S.nCat === "none" ? !noteCatDef(n.tag) : !!n.tag && inFolder.includes(n.tag)));
   const list = q ? all.filter((n) => n.title.toLowerCase().includes(ql) || n.body.toLowerCase().includes(ql)) : all;
   const rows = list
     .slice(0, 300)
@@ -551,9 +700,8 @@ function noteList() {
         <small>${inBody ? T.inBody : ""}${snippet(n.body, q, 60) || T.blank}</small><span class="meta">${esc(ago(n.updated_at))}</span></button>`;
     })
     .join("");
-  if (rows) return `${q ? `<div class="grp">${T.found(list.length)}</div>` : ""}<div class="card">${rows}</div>${more}`;
+  if (rows) return `${q ? `<div class="grp">${T.found(list.length)}</div>` : ""}<div class="card">${rows}</div>`;
   if (q) return empty("normal", TEXT.notFound(mascotOn()));
-  if (more) return more;
   if (S.nCat !== "all" && notes().length) return empty("normal", T.catEmpty, T.catEmptySub);
   return empty("normal", T.notesEmpty, T.notesEmptySub);
 }
@@ -716,7 +864,7 @@ function repeatBlock(rep: Repeat, d0: Date) {
   return `<select class="field" id="ed-kind" aria-label="${T.repeat}">${REPEAT_KINDS.map(([k, l]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${l}</option>`).join("")}</select>
     ${repeatExtrasHtml(rep as RepeatArg, kind, d0, "inline")}
     <div class="wd" id="ed-week" ${kind === "weekly" ? "" : "hidden"}>${WEEK.map((w, i) => `<button type="button" class="chip" data-wd="${i + 1}" aria-pressed="${days.includes(i + 1)}">${w}</button>`).join("")}</div>
-    <div class="inline" id="ed-month" ${kind === "monthly" ? "" : "hidden"}>${T.everyMonth} <input class="field" type="number" inputmode="numeric" min="1" max="31" id="ed-md" value="${rep.monthday || d0.getDate()}"> ${T.day}</div>
+    <div id="ed-month" ${kind === "monthly" ? "" : "hidden"}>${monthGridHtml(pickedMonthdays(rep as RepeatArg, d0), "ed-mgrid", T.monthTip)}</div>
     <div class="inline" id="ed-int" ${kind === "interval" ? "" : "hidden"}>${T.every} <input class="field" type="number" inputmode="numeric" min="1" max="365" id="ed-every" value="${rep.every || 2}"> ${T.days}</div>`;
 }
 
@@ -725,10 +873,14 @@ function readRepeat(s: HTMLElement): Repeat | null {
   const k = $<HTMLSelectElement>("#ed-kind", s).value;
   const picked = $$("#ed-week [data-wd]", s).filter((c) => c.getAttribute("aria-pressed") === "true").map((c) => Number(c.dataset.wd));
   if (k === "weekly" && !picked.length) return null;
+  // 每月几号能选好几天（需求-1.x 第 47.4 节）：只选了最后一天的存成 month_last
+  const md = k === "monthly" ? readMonthly(s) : null;
+  if (k === "monthly" && !md) return null;
   return {
-    kind: k as Repeat["kind"],
+    kind: (md?.kind ?? k) as Repeat["kind"],
     days: k === "weekly" ? picked : [],
-    monthday: k === "monthly" ? Math.min(31, Math.max(1, Number($<HTMLInputElement>("#ed-md", s).value) || 1)) : 0,
+    monthday: md?.monthday ?? 0,
+    ...(md?.monthdays?.length ? { monthdays: md.monthdays } : {}),
     every: k === "interval" ? Math.max(1, Number($<HTMLInputElement>("#ed-every", s).value) || 1) : 0,
     month: 0,
     nth: 0,
@@ -753,9 +905,11 @@ function openReminder(r: SReminder, isNew = false) {
       ${currentTags().length ? `<div class="fld"><span>${T.category}</span><div class="chips wrap" id="ed-tags">${tagChips(r.tag)}</div></div>` : ""}
       <div class="swrow"><div>${T.urgent}<small>${T.urgentSub}</small></div><button type="button" class="tog" role="switch" id="ed-urgent" aria-checked="${r.urgent}" aria-label="${T.urgent}"></button></div>
       <label class="fld">${T.detail}<textarea class="field" id="ed-detail" rows="2" placeholder="${T.detailPh}">${esc(r.detail)}</textarea></label>
+      ${remPics(r).length ? `<div class="fld"><span>${T.pics}</span><div class="rpics">${remPics(r).map((a) => `<span class="att"><img data-att="${esc(a.file)}" alt=""></span>`).join("")}</div></div>` : ""}
       <p class="ferr" id="ed-err" role="alert"></p>
     </form>
     <div class="acts">${isNew ? "" : `<button type="button" class="btn danger" id="ed-del">${T.del}</button>`}${!isNew && r.done && !isRecurring(r.repeat) ? `<button type="button" class="btn" id="ed-undo">${T.undone}</button>` : ""}<span class="sp"></span><button class="btn pri" form="ed" type="submit">${T.save}</button></div>`);
+  loadImages(s);
   const pv = $("#ed-pv", s);
   const dateIn = $<HTMLInputElement>("#ed-date", s);
   const timeIn = $<HTMLInputElement>("#ed-time", s);
@@ -773,6 +927,9 @@ function openReminder(r: SReminder, isNew = false) {
     showRepeatExtras(s, k);
     $("#ed-date-l", s).textContent = k === "none" ? T.date : T.startDate;
   };
+  /** 每月几号的格子：重复那一栏重新画过以后要再绑一次 */
+  const bindGrid = () => bindMonthGrid(s, () => parseDT(`${dateIn.value} ${timeIn.value || "09:00"}`) ?? new Date(), syncPreview);
+  bindGrid();
   // 「什么时候」打一句话：认出来就填好下面的日期、时间、重复
   let whenTimer = 0;
   s.addEventListener("input", (e) => {
@@ -791,6 +948,7 @@ function openReminder(r: SReminder, isNew = false) {
       dateIn.value = got.due.slice(0, 10);
       timeIn.value = got.allday ? "" : got.due.slice(11, 16);
       $("#ed-rep", s).innerHTML = repeatBlock(got.repeat, parseDT(got.due) ?? new Date());
+      bindGrid();
       kindChanged();
       syncPreview();
     }, 250);
@@ -802,6 +960,9 @@ function openReminder(r: SReminder, isNew = false) {
   });
   s.addEventListener("click", async (e) => {
     const el = e.target as HTMLElement;
+    // 待办上的图片：点了看大图
+    const pic = el.closest<HTMLImageElement>(".rpics img");
+    if (pic?.src && !pic.parentElement!.classList.contains("wait")) return viewImage(pic.src);
     const wd = el.closest<HTMLElement>("[data-wd]");
     if (wd) {
       wd.setAttribute("aria-pressed", String(wd.getAttribute("aria-pressed") !== "true"));
@@ -1640,6 +1801,10 @@ app.addEventListener("click", async (e) => {
   }
   const nb = el.closest<HTMLElement>("[data-note]");
   if (nb) return openNote(nb.dataset.note!);
+  const om = el.closest<HTMLElement>("[data-otpmore]");
+  if (om) return openOtpMore(om.dataset.otpmore!);
+  const ot = el.closest<HTMLElement>("[data-otp]");
+  if (ot) return copyOtp(ot.dataset.otp!);
   const rf = el.closest<HTMLElement>("[data-rf]");
   if (rf) {
     S.rFilter = rf.dataset.rf!;
@@ -1656,6 +1821,7 @@ app.addEventListener("click", async (e) => {
   if (act === "paste") return void pasteClip();
   if (act === "new-rem") return openReminder(newReminder(), true);
   if (act === "new-note") return editNote(null);
+  if (act === "otp-add") return openOtpAdd();
   if (act === "style") return openStyle();
   if (act === "home") return openHome();
   if (act === "add-pc") return void openAddPc();
@@ -1760,6 +1926,10 @@ app.addEventListener("input", (e) => {
     S.q = el.value;
     $("#nl").innerHTML = noteList();
     $("[data-act=clear-q]").hidden = !S.q;
+  }
+  if (el.id === "oq") {
+    S.oq = el.value;
+    $("#ol").innerHTML = otpList();
   }
 });
 

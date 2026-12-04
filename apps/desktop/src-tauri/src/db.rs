@@ -31,7 +31,7 @@ pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s.trim(), FMT).ok()
 }
 
-fn new_uid() -> String {
+pub(crate) fn new_uid() -> String {
     Uuid::now_v7().to_string()
 }
 
@@ -57,6 +57,11 @@ pub struct Repeat {
     pub month: u32,
     /// 每月第几个周几：1–5，-1 最后一个，0 表示沿用开始日期（0.2 加）
     pub nth: i32,
+    /// monthly 选了好几天：1–31，32 是最后一天，从小到大（1.0.15 加，需求-1.x 第 47.4 节）。
+    /// 只选一天时空着、用 monthday；选了好几天时 monthday 是第一天（32 写 31），旧版只在那天响。
+    /// 不放在 days 里：以前 AI 偶尔给 monthly 也填了周几，存下来的旧数据里有
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub monthdays: Vec<u32>,
 }
 
 impl Repeat {
@@ -98,6 +103,9 @@ pub struct Reminder {
     pub started_at: Option<String>,
     /// 上次完成时从「开始做」到完成用了几秒（完成的那一行写「用了 25 分钟」）；没点过开始做是 None
     pub used_sec: Option<i64>,
+    /// 这条待办自己带的图片（附件的文件名，按加的先后，需求-1.x 第 47.1 节）。从 attachments 查出来给界面看，
+    /// 存提醒时不看它：加、删图片走 save_reminder_pic / drop_reminder_pic
+    pub pics: Vec<String>,
 }
 
 impl Reminder {
@@ -126,6 +134,8 @@ pub struct Note {
 pub struct Trash {
     pub reminders: Vec<Reminder>,
     pub notes: Vec<Note>,
+    /// 删掉的 2FA（需求-1.x 第 46 节）
+    pub otps: Vec<crate::otp::OtpTrash>,
 }
 
 pub fn open(dir: &Path) -> rusqlite::Result<Connection> {
@@ -252,6 +262,10 @@ pub fn add_new_columns(conn: &Connection) -> rusqlite::Result<()> {
     // 开始做、用了多久（需求-1.x 第 45.2 节）
     add_column(conn, "reminders", "started_at", "TEXT")?;
     add_column(conn, "reminders", "used_sec", "INTEGER")?;
+    // 待办自己带的图片：挂在哪条待办上（需求-1.x 第 47.1 节，1.0.15）。和 note_uid 只会有一个
+    add_column(conn, "attachments", "reminder_uid", "TEXT")?;
+    // 2FA（需求-1.x 第 46 节）。放在这里建：旧的导出包里没有这张表，恢复时也要有
+    crate::otp::create_table(conn)?;
     Ok(())
 }
 
@@ -305,7 +319,8 @@ pub fn device_id(c: &Connection) -> rusqlite::Result<String> {
     Ok(d)
 }
 
-const R_COLS: &str = "id,title,detail,tag,urgent,due_at,repeat,snoozed_until,done,state,snooze_count,last_done_at,completed_at,created_at,uid,only_on,updated_at,deleted_at,note_uid,todo,vague,allday,started_at,used_sec";
+const R_COLS: &str = "id,title,detail,tag,urgent,due_at,repeat,snoozed_until,done,state,snooze_count,last_done_at,completed_at,created_at,uid,only_on,updated_at,deleted_at,note_uid,todo,vague,allday,started_at,used_sec,
+    (SELECT group_concat(a.file, '|' ORDER BY a.created_at, a.id) FROM attachments a WHERE a.reminder_uid=reminders.uid AND a.purged=0 AND a.mime LIKE 'image/%')";
 
 fn row_reminder(r: &Row) -> rusqlite::Result<Reminder> {
     let repeat: String = r.get(6)?;
@@ -335,6 +350,7 @@ fn row_reminder(r: &Row) -> rusqlite::Result<Reminder> {
         allday: r.get::<_, i64>(21)? != 0,
         started_at: r.get(22)?,
         used_sec: r.get(23)?,
+        pics: r.get::<_, Option<String>>(24)?.map(|s| s.split('|').map(str::to_string).collect()).unwrap_or_default(),
     })
 }
 
@@ -520,6 +536,12 @@ pub fn purge_reminder(c: &Connection, id: i64) -> rusqlite::Result<()> {
             "UPDATE notes SET reminder_id=NULL, reminder_uid=NULL, ver=?2, dirty=1 WHERE reminder_id=?1",
             params![id, ver],
         )?;
+        // 待办自己带的图片一起删；文件由每天的清理删掉
+        c.execute(
+            "UPDATE attachments SET purged=1, deleted_at=?2, ver=?3, dirty=1
+             WHERE purged=0 AND reminder_uid=(SELECT uid FROM reminders WHERE id=?1)",
+            params![id, now_sec(), clock::next()],
+        )?;
     }
     Ok(())
 }
@@ -667,7 +689,7 @@ pub fn list_trash(c: &Connection) -> rusqlite::Result<Trash> {
         "SELECT {N_COLS} FROM notes WHERE deleted_at IS NOT NULL AND purged=0 ORDER BY deleted_at DESC"
     ))?;
     let notes = st.query_map([], row_note)?.collect::<rusqlite::Result<_>>()?;
-    Ok(Trash { reminders, notes })
+    Ok(Trash { reminders, notes, otps: crate::otp::trash_list(c)? })
 }
 
 /// 彻底删除回收站里在 `before` 之前删掉的东西；`before` 为 None 时清空整个回收站。返回删了几条。
@@ -680,7 +702,7 @@ pub fn purge_trash(c: &Connection, before: Option<&str>) -> rusqlite::Result<usi
         let rows = st.query_map([before], |r| r.get(0))?;
         rows.collect()
     };
-    let (rs, ns) = (ids("reminders")?, ids("notes")?);
+    let (rs, ns, os) = (ids("reminders")?, ids("notes")?, ids("otps")?);
     let tx = c.unchecked_transaction()?;
     for id in &rs {
         purge_reminder(&tx, *id)?;
@@ -688,8 +710,11 @@ pub fn purge_trash(c: &Connection, before: Option<&str>) -> rusqlite::Result<usi
     for id in &ns {
         purge_note(&tx, *id)?;
     }
+    for id in &os {
+        crate::otp::purge(&tx, *id)?;
+    }
     tx.commit()?;
-    Ok(rs.len() + ns.len())
+    Ok(rs.len() + ns.len() + os.len())
 }
 
 // ---------- 图片（附件） ----------
@@ -880,18 +905,183 @@ pub fn get_attachment(c: &Connection, file: &str) -> rusqlite::Result<Option<Att
 pub fn attach_to_note(c: &Connection, files: &[String], note_uid: &str) -> rusqlite::Result<()> {
     for f in files {
         c.execute(
-            "UPDATE attachments SET note_uid=?2, ver=?3, dirty=1 WHERE file=?1",
+            "UPDATE attachments SET note_uid=?2, reminder_uid=NULL, ver=?3, dirty=1 WHERE file=?1",
             params![f, note_uid, clock::next()],
         )?;
     }
     Ok(())
 }
 
-/// 不属于任何笔记的这些图片标记为彻底删除
+/// 给待办加一张图片（需求-1.x 第 47.1 节）：图片挂在待办上，不再另建笔记。这条待办已经有一样的（内容的 SHA-256 相同），
+/// 不重复存，回已经有的那个文件名
+pub fn save_reminder_pic(c: &Connection, data_dir: &Path, mime: &str, name: &str, bytes: &[u8], reminder_uid: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    if reminder_uid.is_empty() {
+        return Err("还没存好这条待办，先存一下再加图片".into());
+    }
+    let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let same: Option<String> = c
+        .query_row(
+            "SELECT file FROM attachments WHERE reminder_uid=?1 AND sha256=?2 AND purged=0",
+            params![reminder_uid, sha],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(f) = same {
+        return Ok(f);
+    }
+    let file = save_file(c, data_dir, mime, name, bytes, None, None)?;
+    c.execute("UPDATE attachments SET reminder_uid=?2 WHERE file=?1", params![file, reminder_uid]).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// 先存好的图片（快捷框粘的、手机发来的）挂到一条待办上
+pub fn attach_to_reminder(c: &Connection, files: &[String], reminder_uid: &str) -> rusqlite::Result<()> {
+    for f in files {
+        c.execute(
+            "UPDATE attachments SET reminder_uid=?2, note_uid=NULL, ver=?3, dirty=1 WHERE file=?1 AND purged=0",
+            params![f, reminder_uid, clock::next()],
+        )?;
+    }
+    Ok(())
+}
+
+/// 待办上去掉一张图片：直接彻底删除（待办自己能删、恢复，单张图片不进回收站）
+pub fn drop_reminder_pic(c: &Connection, file: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE attachments SET purged=1, deleted_at=?2, ver=?3, dirty=1 WHERE file=?1 AND reminder_uid IS NOT NULL AND purged=0",
+        params![file, now_sec(), clock::next()],
+    )
+}
+
+/// 正文里的附件（`](att:文件名)`），照出现的先后，不重复
+pub fn body_attachments(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = body;
+    while let Some(i) = rest.find("](att:") {
+        let after = &rest[i + 6..];
+        let len = after.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_')).unwrap_or(after.len());
+        let f = &after[..len];
+        if len > 0 && after[len..].starts_with(')') && !out.iter().any(|x| x == f) {
+            out.push(f.to_string());
+        }
+        rest = &after[len..];
+    }
+    out
+}
+
+/// 正文去掉图片那几行里的图片（`![…](att:…)`），剩下的文字；空出来的行也去掉
+pub fn strip_images(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(i) = rest.find("![") {
+        let tail = &rest[i + 2..];
+        let pic = tail.find("](att:").filter(|&c| !tail[..c].contains(']')).and_then(|c| {
+            let after = &tail[c + 6..];
+            after.find(')').filter(|&e| after[..e].chars().all(|ch| ch.is_ascii_alphanumeric() || "._-".contains(ch))).map(|e| i + 2 + c + 6 + e + 1)
+        });
+        match pic {
+            Some(end) => {
+                out.push_str(&rest[..i]);
+                rest = &rest[end..];
+            }
+            None => {
+                out.push_str(&rest[..i + 2]);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    let lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for l in lines {
+        // 连着的空行留一个
+        if l.trim().is_empty() && kept.last().is_none_or(|p| p.trim().is_empty()) {
+            continue;
+        }
+        kept.push(l);
+    }
+    kept.join("\n").trim().to_string()
+}
+
+/// 提醒转成笔记（需求-1.x 第 42.2、47.1 节）：新建一篇笔记（标题、正文、分类由界面给），待办上的图片搬进笔记、
+/// 接在正文最后，待办进回收站。回新笔记
+pub fn reminder_to_note(c: &Connection, id: i64, title: &str, body: &str, tag: Option<&str>) -> rusqlite::Result<Option<Note>> {
+    let Some(r) = get_reminder(c, id)? else { return Ok(None) };
+    let tx = c.unchecked_transaction()?;
+    let pics: String = r.pics.iter().map(|f| format!("![](att:{f})")).collect::<Vec<_>>().join("\n");
+    let body = [body.trim_end(), pics.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let nid = upsert_note(&tx, &Note { title: title.into(), body, tag: tag.map(Into::into), ..Default::default() })?;
+    let note = get_note(&tx, nid)?.expect("刚存的笔记");
+    tx.execute(
+        "UPDATE attachments SET note_uid=?2, reminder_uid=NULL, ver=?3, dirty=1 WHERE reminder_uid=?1 AND purged=0",
+        params![r.uid, note.uid, clock::next()],
+    )?;
+    delete_reminder(&tx, id)?;
+    tx.commit()?;
+    Ok(Some(note))
+}
+
+/// 笔记转成待办（需求-1.x 第 47.1 节第 4 条）：标题是待办的标题，正文去掉图片后是补充说明，没定时间；笔记里的附件
+/// （图片、文件）搬到待办上，笔记进回收站（正文不动，撤销时原样回来）。分类由界面给（同名的笔记分类、待办分类对上）。回新待办
+pub fn note_to_reminder(c: &Connection, id: i64, tag: Option<&str>) -> rusqlite::Result<Option<Reminder>> {
+    let Some(n) = get_note(c, id)? else { return Ok(None) };
+    let tx = c.unchecked_transaction()?;
+    let title = if n.title.trim().is_empty() { n.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(40).collect() } else { n.title.trim().to_string() };
+    let r = Reminder { title, detail: strip_images(&n.body), tag: tag.map(Into::into), due_at: NO_DATE.into(), ..Default::default() };
+    let rid = upsert_reminder(&tx, &r)?;
+    let uid: String = tx.query_row("SELECT uid FROM reminders WHERE id=?1", [rid], |x| x.get(0))?;
+    let ver = clock::next();
+    tx.execute(
+        "UPDATE attachments SET reminder_uid=?2, note_uid=NULL, ver=?3, dirty=1 WHERE note_uid=?1 AND purged=0",
+        params![n.uid, uid, ver],
+    )?;
+    // 正文里引用了、却挂在别处（快速记笔记先存的、没归到这篇的）的图片也带上
+    for f in body_attachments(&n.body) {
+        tx.execute(
+            "UPDATE attachments SET reminder_uid=?2, ver=?3, dirty=1 WHERE file=?1 AND note_uid IS NULL AND reminder_uid IS NULL AND purged=0",
+            params![f, uid, ver],
+        )?;
+    }
+    delete_note(&tx, id)?;
+    tx.commit()?;
+    get_reminder(c, rid)
+}
+
+/// 撤销上面两种转换：`to_note` 是「提醒转成笔记」撤销（图片搬回待办、笔记彻底删掉、待办从回收站回来），
+/// 否则是「笔记转成待办」撤销（附件搬回笔记、待办彻底删掉、笔记从回收站回来）
+pub fn undo_convert(c: &Connection, to_note: bool, reminder_id: i64, note_id: i64) -> rusqlite::Result<()> {
+    let tx = c.unchecked_transaction()?;
+    let r_uid: Option<String> = tx.query_row("SELECT uid FROM reminders WHERE id=?1 AND purged=0", [reminder_id], |x| x.get(0)).optional()?;
+    let n_uid: Option<String> = tx.query_row("SELECT uid FROM notes WHERE id=?1 AND purged=0", [note_id], |x| x.get(0)).optional()?;
+    let (Some(r_uid), Some(n_uid)) = (r_uid, n_uid) else { return Ok(()) };
+    let ver = clock::next();
+    if to_note {
+        tx.execute(
+            "UPDATE attachments SET reminder_uid=?2, note_uid=NULL, ver=?3, dirty=1 WHERE note_uid=?1 AND purged=0",
+            params![n_uid, r_uid, ver],
+        )?;
+        delete_note(&tx, note_id)?;
+        purge_note(&tx, note_id)?;
+        restore_reminder(&tx, reminder_id)?;
+    } else {
+        tx.execute(
+            "UPDATE attachments SET note_uid=?2, reminder_uid=NULL, ver=?3, dirty=1 WHERE reminder_uid=?1 AND purged=0",
+            params![r_uid, n_uid, ver],
+        )?;
+        delete_reminder(&tx, reminder_id)?;
+        purge_reminder(&tx, reminder_id)?;
+        restore_note(&tx, note_id)?;
+    }
+    tx.commit()
+}
+
+/// 不属于任何笔记、也不挂在待办上的这些图片标记为彻底删除
 fn drop_loose_attachments(c: &Connection, files: &[String]) -> rusqlite::Result<()> {
     for f in files {
         c.execute(
-            "UPDATE attachments SET purged=1, deleted_at=?2, ver=?3, dirty=1 WHERE file=?1 AND note_uid IS NULL AND purged=0",
+            "UPDATE attachments SET purged=1, deleted_at=?2, ver=?3, dirty=1 WHERE file=?1 AND note_uid IS NULL AND reminder_uid IS NULL AND purged=0",
             params![f, now_sec(), clock::next()],
         )?;
     }
@@ -1032,7 +1222,7 @@ pub fn list_devices(c: &Connection, me: &str) -> rusqlite::Result<Vec<Device>> {
 pub fn mark_all_dirty(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
         "UPDATE reminders SET dirty=1; UPDATE notes SET dirty=1; UPDATE attachments SET dirty=1;
-         UPDATE inbox SET dirty=1; UPDATE devices SET dirty=1; UPDATE shared SET dirty=1;",
+         UPDATE inbox SET dirty=1; UPDATE devices SET dirty=1; UPDATE shared SET dirty=1; UPDATE otps SET dirty=1;",
     )
 }
 
@@ -1040,7 +1230,7 @@ pub fn mark_all_dirty(c: &Connection) -> rusqlite::Result<()> {
 pub fn wipe_synced(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
         "DELETE FROM reminders; DELETE FROM notes; DELETE FROM attachments; DELETE FROM inbox;
-         DELETE FROM devices; DELETE FROM shared;",
+         DELETE FROM devices; DELETE FROM shared; DELETE FROM otps;",
     )
 }
 
@@ -1582,5 +1772,70 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["dingmi-2026-01-02.db", "dingmi-2026-01-03.db"]);
+    }
+
+    /// 待办自己带的图片（需求-1.x 第 47.1 节）：提醒转成笔记、笔记转成待办，图片跟着走；撤销能回去
+    #[test]
+    fn convert_with_pics() {
+        let dir = temp_dir("convert");
+        let c = open(&dir).unwrap();
+        let rid = upsert_reminder(&c, &Reminder { title: "万有汽车流程问题".into(), detail: "卡在财务审批".into(), due_at: NO_DATE.into(), ..Default::default() }).unwrap();
+        let ruid = get_reminder(&c, rid).unwrap().unwrap().uid;
+        let f1 = save_reminder_pic(&c, &dir, "image/png", "", b"a", &ruid).unwrap();
+        let f2 = save_reminder_pic(&c, &dir, "image/png", "", b"b", &ruid).unwrap();
+        assert!(save_reminder_pic(&c, &dir, "image/png", "", b"c", "").is_err());
+
+        // 待办转成笔记：图片接在正文后面，归到笔记下；待办进回收站
+        let n = reminder_to_note(&c, rid, "万有汽车流程问题", "卡在财务审批", Some("work")).unwrap().unwrap();
+        assert_eq!(n.body, format!("卡在财务审批\n\n![](att:{f1})\n![](att:{f2})"));
+        assert!(get_reminder(&c, rid).unwrap().is_none());
+        // 回收站里的待办彻底删掉，图片不跟着删（已经归笔记了）
+        purge_reminder(&c, rid).unwrap();
+        assert_eq!(list_attachments(&c).unwrap().len(), 2);
+
+        // 笔记转成待办：正文去掉图片做补充说明，图片挂到待办上，笔记进回收站（正文不动）
+        let r = note_to_reminder(&c, n.id, Some("work")).unwrap().unwrap();
+        assert_eq!((r.title.as_str(), r.detail.as_str(), r.due_at.as_str(), r.tag.as_deref()), ("万有汽车流程问题", "卡在财务审批", NO_DATE, Some("work")));
+        assert_eq!(r.pics, vec![f1.clone(), f2.clone()]);
+        assert!(get_note(&c, n.id).unwrap().is_none());
+        // 回收站里的笔记彻底删掉：图片已经归待办，不跟着删
+        purge_note(&c, n.id).unwrap();
+        assert_eq!(get_reminder(&c, r.id).unwrap().unwrap().pics.len(), 2);
+
+        // 撤销「笔记转成待办」：附件回笔记、待办彻底删掉、笔记回来
+        let n2 = upsert_note(&c, &Note { title: "".into(), body: format!("舒婷的问题\n![](att:{f1})"), ..Default::default() }).unwrap();
+        let n2uid = get_note(&c, n2).unwrap().unwrap().uid;
+        let r2 = save_reminder_pic(&c, &dir, "image/png", "", b"d", &get_reminder(&c, r.id).unwrap().unwrap().uid).unwrap();
+        // 归到笔记下就不再挂在待办上
+        attach_to_note(&c, std::slice::from_ref(&r2), &n2uid).unwrap();
+        assert!(get_reminder(&c, r.id).unwrap().unwrap().pics.iter().all(|f| f != &r2));
+        let t = note_to_reminder(&c, n2, None).unwrap().unwrap();
+        // 没标题的用正文第一行
+        assert_eq!((t.title.as_str(), t.detail.as_str()), ("舒婷的问题", "舒婷的问题"));
+        assert_eq!(t.pics, vec![r2.clone()]);
+        undo_convert(&c, false, t.id, n2).unwrap();
+        assert!(get_note(&c, n2).unwrap().is_some());
+        assert!(list_trash(&c).unwrap().reminders.iter().all(|x| x.id != t.id));
+        let owner: Option<String> = c.query_row("SELECT note_uid FROM attachments WHERE file=?1 AND purged=0", [&r2], |x| x.get(0)).unwrap();
+        assert_eq!(owner.as_deref(), Some(n2uid.as_str()));
+
+        // 撤销「提醒转成笔记」：图片回待办、笔记彻底删掉、待办回来
+        let keep = get_reminder(&c, r.id).unwrap().unwrap();
+        let n3 = reminder_to_note(&c, keep.id, &keep.title, &keep.detail, None).unwrap().unwrap();
+        undo_convert(&c, true, keep.id, n3.id).unwrap();
+        assert_eq!(get_reminder(&c, keep.id).unwrap().unwrap().pics, vec![f1.clone(), f2.clone()]);
+        assert!(list_trash(&c).unwrap().notes.iter().all(|x| x.id != n3.id));
+        assert_eq!(list_attachments(&c).unwrap().iter().filter(|a| a.file == f1).count(), 1);
+
+        // 去掉一张
+        drop_reminder_pic(&c, &f1).unwrap();
+        assert_eq!(get_reminder(&c, keep.id).unwrap().unwrap().pics, vec![f2.clone()]);
+    }
+
+    #[test]
+    fn strip_and_find_images() {
+        assert_eq!(strip_images("看这两张\n![](att:a.png)\n![说明](att:b-1.jpg)\n\n\n后面\n[合同.pdf](att:c.pdf)\n![](https://x/y.png)"), "看这两张\n\n后面\n[合同.pdf](att:c.pdf)\n![](https://x/y.png)");
+        assert_eq!(strip_images("![](att:a.png)"), "");
+        assert_eq!(body_attachments("![](att:a.png) [x](att:c.pdf) ![](att:a.png) [坏](att:)"), vec!["a.png", "c.pdf"]);
     }
 }

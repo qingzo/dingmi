@@ -82,6 +82,9 @@ pub struct SAttachment {
     /// 后来放得下了（换了套餐、换了同步方式）那台设备会清掉它、把文件传上去
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_on: Option<String>,
+    /// 挂在哪条待办上（1.0.15 加的，需求-1.x 第 47.1 节）。旧版传来的没有；旧版不认得，当成不属于笔记的图片放着不管
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder_uid: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -99,6 +102,25 @@ pub struct SInbox {
 pub struct SDevice {
     pub uid: String,
     pub name: String,
+}
+
+/// 2FA（1.0.14 加的，需求-1.x 第 46 节）。密钥和别的记录一样端到端加密；彻底删除时密钥、名字清空。
+/// 旧版叮咪不认识这种记录，收到跳过（engine.rs 里解不开、认不出的都跳过）
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SOtp {
+    pub uid: String,
+    pub name: String,
+    pub acct: String,
+    pub secret: String,
+    pub digits: u32,
+    pub period: u32,
+    pub algo: String,
+    pub pinned: bool,
+    pub pos: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+    pub purged: bool,
 }
 
 /// 只有一条的共用记录：共用设置（uid "settings"）、今天收尾过没有（uid "wrapped"，内容是日期）
@@ -119,6 +141,7 @@ pub enum Payload {
     Inbox(SInbox),
     Device(SDevice),
     Shared(SShared),
+    Otp(SOtp),
 }
 
 impl Payload {
@@ -130,6 +153,7 @@ impl Payload {
             Payload::Inbox(x) => &x.uid,
             Payload::Device(x) => &x.uid,
             Payload::Shared(x) => &x.uid,
+            Payload::Otp(x) => &x.uid,
         }
     }
 }
@@ -293,7 +317,7 @@ fn collect(c: &Connection, filter: &str, att: &str, limit: usize) -> rusqlite::R
     )?);
     out.extend(rows(
         c,
-        &format!("SELECT uid,file,mime,size,sha256,note_uid,created_at,deleted_at,purged,ver,name,only_on FROM attachments WHERE {filter}{att} LIMIT ?1"),
+        &format!("SELECT uid,file,mime,size,sha256,note_uid,created_at,deleted_at,purged,ver,name,only_on,reminder_uid FROM attachments WHERE {filter}{att} LIMIT ?1"),
         left(&out),
         |r| {
             Ok(Dirty {
@@ -312,6 +336,7 @@ fn collect(c: &Connection, filter: &str, att: &str, limit: usize) -> rusqlite::R
                     purged: opt_bool(r, 8)?,
                     name: r.get(10)?,
                     only_on: r.get(11)?,
+                    reminder_uid: r.get(12)?,
                 }),
             })
         },
@@ -354,6 +379,33 @@ fn collect(c: &Connection, filter: &str, att: &str, limit: usize) -> rusqlite::R
             payload: Payload::Shared(SShared { uid: r.get(0)?, value: r.get(1)? }),
         })
     })?);
+    out.extend(rows(
+        c,
+        &format!("SELECT uid,name,acct,secret,digits,period,algo,pinned,pos,created_at,updated_at,deleted_at,purged,ver FROM otps WHERE {filter} LIMIT ?1"),
+        left(&out),
+        |r| {
+            Ok(Dirty {
+                table: "otps",
+                uid: r.get(0)?,
+                ver: r.get(13)?,
+                payload: Payload::Otp(SOtp {
+                    uid: r.get(0)?,
+                    name: r.get(1)?,
+                    acct: r.get(2)?,
+                    secret: r.get(3)?,
+                    digits: r.get(4)?,
+                    period: r.get(5)?,
+                    algo: r.get(6)?,
+                    pinned: opt_bool(r, 7)?,
+                    pos: r.get(8)?,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
+                    deleted_at: r.get(11)?,
+                    purged: opt_bool(r, 12)?,
+                }),
+            })
+        },
+    )?);
     Ok(out)
 }
 
@@ -446,12 +498,13 @@ pub fn apply(c: &Connection, data_dir: &Path, ver: &str, p: &Payload) -> rusqlit
             }
             let path = db::attachment_dir(data_dir).join(&a.file);
             let n = c.execute(
-                "INSERT INTO attachments(uid,file,mime,size,sha256,note_uid,created_at,deleted_at,purged,ver,dirty,local_ok,name,only_on)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13)
+                "INSERT INTO attachments(uid,file,mime,size,sha256,note_uid,created_at,deleted_at,purged,ver,dirty,local_ok,name,only_on,reminder_uid)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13,?14)
                  ON CONFLICT(uid) DO UPDATE SET
                     file=excluded.file, mime=excluded.mime, size=excluded.size, sha256=excluded.sha256,
                     note_uid=excluded.note_uid, created_at=excluded.created_at, deleted_at=excluded.deleted_at,
-                    purged=excluded.purged, ver=excluded.ver, dirty=0, name=excluded.name, only_on=excluded.only_on
+                    purged=excluded.purged, ver=excluded.ver, dirty=0, name=excluded.name, only_on=excluded.only_on,
+                    reminder_uid=excluded.reminder_uid
                  WHERE excluded.ver > attachments.ver",
                 params![
                     a.uid,
@@ -466,7 +519,8 @@ pub fn apply(c: &Connection, data_dir: &Path, ver: &str, p: &Payload) -> rusqlit
                     ver,
                     path.exists() as i64,
                     db::clean_file_name(&a.name),
-                    a.only_on
+                    a.only_on,
+                    a.reminder_uid
                 ],
             )?;
             if n > 0 && a.purged {
@@ -509,6 +563,32 @@ pub fn apply(c: &Connection, data_dir: &Path, ver: &str, p: &Payload) -> rusqlit
             }
             n
         }
+        // 2FA：这台电脑上最近用过的时间（used_at）只属于本机，不动
+        Payload::Otp(o) => c.execute(
+            "INSERT INTO otps(uid,name,acct,secret,digits,period,algo,pinned,pos,created_at,updated_at,deleted_at,purged,ver,dirty)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0)
+             ON CONFLICT(uid) DO UPDATE SET
+                name=excluded.name, acct=excluded.acct, secret=excluded.secret, digits=excluded.digits, period=excluded.period,
+                algo=excluded.algo, pinned=excluded.pinned, pos=excluded.pos, created_at=excluded.created_at,
+                updated_at=excluded.updated_at, deleted_at=excluded.deleted_at, purged=excluded.purged, ver=excluded.ver, dirty=0
+             WHERE excluded.ver > otps.ver",
+            params![
+                o.uid,
+                o.name,
+                o.acct,
+                o.secret,
+                o.digits,
+                o.period,
+                o.algo,
+                o.pinned as i64,
+                o.pos,
+                o.created_at,
+                o.updated_at,
+                o.deleted_at,
+                o.purged as i64,
+                ver
+            ],
+        )?,
     };
     Ok(n > 0)
 }
@@ -563,7 +643,7 @@ pub fn has_dirty(c: &Connection) -> bool {
 
 /// 全部记录的 (uid, 版本号)，按 uid 排好。备份时用来看有没有变化，比取全部内容轻得多
 pub fn versions(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    let sql = ["reminders", "notes", "attachments", "inbox", "devices", "shared"]
+    let sql = ["reminders", "notes", "attachments", "inbox", "devices", "shared", "otps"]
         .map(|t| format!("SELECT uid, ver FROM {t}"))
         .join(" UNION ALL ")
         + " ORDER BY 1, 2";
@@ -626,6 +706,21 @@ mod tests {
         assert!(!old.vague);
         assert!(!old.allday);
         assert_eq!((old.repeat.month, old.repeat.nth), (0, 0));
+        assert!(old.repeat.monthdays.is_empty());
+    }
+
+    #[test]
+    fn monthly_several_days_sync() {
+        // 每月好几天（需求-1.x 第 47.4 节）：monthdays 跟着同步，数据库里存得下
+        let (da, db_) = (temp("a"), temp("b"));
+        let a = db::open(&da).unwrap();
+        let b = db::open(&db_).unwrap();
+        let repeat = Repeat { kind: "monthly".into(), monthday: 1, monthdays: vec![1, 5, 7, 32], ..Default::default() };
+        let r = Reminder { title: "交日报".into(), due_at: "2099-01-01 09:00".into(), repeat: repeat.clone(), ..Default::default() };
+        upsert_reminder(&a, &r).unwrap();
+        assert_eq!(list_reminders(&a).unwrap()[0].repeat, repeat);
+        assert_eq!(sync(&a, &b, &db_), 1);
+        assert_eq!(list_reminders(&b).unwrap()[0].repeat, repeat);
     }
 
     #[test]
@@ -640,6 +735,33 @@ mod tests {
         let by = |t: &str| got.iter().find(|r| r.title == t).unwrap();
         assert!(db::is_undated(&by("整理资料").due_at));
         assert!(by("交报告").allday && !by("整理资料").allday);
+    }
+
+    /// 2FA 跟着同步；这台电脑上最近用过的时间不传；彻底删除后密钥不留（需求-1.x 第 46 节）
+    #[test]
+    fn otp_syncs() {
+        use crate::otp;
+        let (da, db_) = (temp("a"), temp("b"));
+        let a = db::open(&da).unwrap();
+        let b = db::open(&db_).unwrap();
+        let gh = otp::NewOtp { name: "GitHub".into(), acct: "qingzo".into(), secret: "JBSWY3DPEHPK3PXP".into(), digits: 6, period: 30, algo: "SHA1".into() };
+        let id = otp::add(&a, &gh).unwrap().unwrap();
+        otp::set_pinned(&a, id, true).unwrap();
+        otp::touch(&a, id).unwrap();
+        assert_eq!(sync(&a, &b, &db_), 1);
+        let got = &otp::list(&b).unwrap()[0];
+        assert_eq!((&got.o, got.pinned, got.used_at.as_deref()), (&gh, true, None));
+        // 那边改了名字传回来，这边用过的时间还在
+        otp::rename(&b, got.id, "GitHub 公司", "").unwrap();
+        assert_eq!(sync(&b, &a, &da), 1);
+        let back = otp::get(&a, id).unwrap().unwrap();
+        assert!(back.o.name == "GitHub 公司" && back.used_at.is_some());
+        otp::trash(&a, id).unwrap();
+        otp::purge(&a, id).unwrap();
+        assert_eq!(sync(&a, &b, &db_), 1);
+        assert!(otp::list(&b).unwrap().is_empty() && otp::trash_list(&b).unwrap().is_empty());
+        let left: String = b.query_row("SELECT secret FROM otps", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, "");
     }
 
     #[test]
@@ -837,7 +959,52 @@ mod tests {
             purged: false,
             name: String::new(),
             only_on: None,
+            reminder_uid: None,
         });
         assert!(!apply(&b, &db_, "9", &bad).unwrap());
+    }
+
+    /// 待办自己带的图片（需求-1.x 第 47.1 节）：两台电脑来回同步；旧版传来的没有 reminder_uid 也收；彻底删除待办时图片跟着删
+    #[test]
+    fn todo_pics_sync() {
+        let (da, db_) = (temp("a"), temp("b"));
+        let a = db::open(&da).unwrap();
+        let b = db::open(&db_).unwrap();
+        let rid = upsert_reminder(&a, &Reminder { title: "舒婷的问题".into(), due_at: db::NO_DATE.into(), ..Default::default() }).unwrap();
+        let ruid = get_reminder(&a, rid).unwrap().unwrap().uid;
+        let f1 = db::save_reminder_pic(&a, &da, "image/png", "", b"png1", &ruid).unwrap();
+        // 同一张再加一次：不重复存
+        assert_eq!(db::save_reminder_pic(&a, &da, "image/png", "", b"png1", &ruid).unwrap(), f1);
+        let f2 = db::save_reminder_pic(&a, &da, "image/png", "", b"png2", &ruid).unwrap();
+        assert_eq!(get_reminder(&a, rid).unwrap().unwrap().pics, vec![f1.clone(), f2.clone()]);
+        sync(&a, &b, &db_);
+        let rb = list_reminders(&b).unwrap().into_iter().find(|r| r.uid == ruid).unwrap();
+        assert_eq!(rb.pics, vec![f1.clone(), f2.clone()]);
+        // 原图还要下载（和笔记里的图片一样）
+        assert_eq!(missing_files(&b).unwrap().len(), 2);
+        // B 上去掉一张，传回 A
+        db::drop_reminder_pic(&b, &f1).unwrap();
+        sync(&b, &a, &da);
+        assert_eq!(get_reminder(&a, rid).unwrap().unwrap().pics, vec![f2.clone()]);
+
+        // 旧版传来的记录没有 reminder_uid：照收，不挂在哪条待办上
+        let old: Payload = serde_json::from_str(r#"{"k":"attachment","d":{"uid":"old1","file":"old1.png","mime":"image/png","size":3,"sha256":"","note_uid":null,"created_at":"2026-11-01 10:00:00","deleted_at":null,"purged":false}}"#).unwrap();
+        assert!(apply(&b, &db_, "z", &old).unwrap());
+        assert!(db::list_attachments(&b).unwrap().iter().any(|x| x.file == "old1.png"));
+        // 新版写出去的：没挂在待办上的不带这一项（旧版看到的和以前一样）
+        let f3 = db::save_file(&a, &da, "image/png", "", b"png3", None, None).unwrap();
+        let out = dirty(&a, 1000).unwrap();
+        let j = out.iter().find(|d| d.uid == f3.trim_end_matches(".png")).map(|d| serde_json::to_string(&d.payload).unwrap()).unwrap();
+        assert!(!j.contains("reminder_uid"), "{j}");
+
+        // 进回收站、恢复：图片还在；彻底删除：图片跟着删，传到 B 上也删
+        db::delete_reminder(&a, rid).unwrap();
+        db::restore_reminder(&a, rid).unwrap();
+        assert_eq!(get_reminder(&a, rid).unwrap().unwrap().pics, vec![f2.clone()]);
+        db::delete_reminder(&a, rid).unwrap();
+        db::purge_reminder(&a, rid).unwrap();
+        sync(&a, &b, &db_);
+        assert!(!db::list_attachments(&b).unwrap().iter().any(|x| x.file == f2));
+        assert!(!db::list_attachments(&a).unwrap().iter().any(|x| x.file == f2));
     }
 }

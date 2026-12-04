@@ -3,9 +3,12 @@ import "../styles/quickbox.css";
 import { mascotOn } from "../lib/look";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, errText, type Device, type FileFound, type FileHit, type LaunchConfig, type LaunchItem, type LaunchStats, type Note, type Reminder, type Settings } from "../lib/api";
+import {
+  api, errText, newNote, type Device, type FileFound, type FileHit, type LaunchConfig, type LaunchItem, type LaunchStats, type Note, type OtpAdded, type OtpFound, type OtpPreview, type OtpView,
+  type Reminder, type Settings,
+} from "../lib/api";
 import { EMPTY_STATS, emptyRows, iconHtml, kindText, markHit, rank, shortName, visible, whereText, type Hit as AppHit } from "../lib/launch";
-import { parseLocal, type ParsedItem, type ParsedReminder } from "../lib/parse";
+import { hasTime as timed, noteWhy, parseLocal, type ParsedItem, type ParsedReminder } from "../lib/parse";
 import { calc, type Calc } from "../lib/calc";
 import { webHit, type WebHit } from "../lib/webkey";
 import { spaceOpens } from "../lib/flashspace";
@@ -13,6 +16,7 @@ import { picKey, quickSaveAll, undoSaved, type Pic, type Saved } from "../lib/qu
 import { highlight, snippet } from "@shared/md";
 import { icon, type IconName } from "@shared/icons";
 import { cat, head } from "@shared/mascot";
+import { fmtCode, isOtpKey, OTP_SOON_MS, otpHit, otpQuickOrder, otpRing, otpTile } from "@shared/otp";
 import { $, ago, copyText, esc, fireAt, friendlyDay, isRecurring, isUndated, NO_DATE, noteCatDef, parseDT, repeatLabel, setNoteCats, setTags, tagColor, tagDef, timeOf } from "@shared/util";
 import { T } from "../text/quickbox";
 import { whenPast, whenShort } from "../text/cards";
@@ -73,9 +77,13 @@ type Row =
   | { kind: "rem"; r: Reminder }
   | { kind: "rec" }
   | { kind: "only" }
+  /** 照规则存成笔记的（好几行、很长、「笔记」开头、只有链接）：按 Tab 换成待办（需求-1.x 第 47.1 节） */
+  | { kind: "astodo" }
   | { kind: "calc"; c: Calc }
   | { kind: "web"; w: WebHit }
-  | { kind: "file"; f: FileHit };
+  | { kind: "file"; f: FileHit }
+  | { kind: "otp"; o: OtpView }
+  | { kind: "otpadd"; f: OtpFound };
 let rows: Row[] = [];
 let sel = 0;
 /** 空着时：最近用过的在上、常用的在下（照 ZTools；见 launch.ts emptyRows），两块连起来放在 recents 里，Alt + 数字、data-r 都照它数；pinSel 是方向键选中的那个 */
@@ -99,6 +107,28 @@ const searchText = (v: string) => (/^[?？]/.test(v) ? v.slice(1).trim() : null)
 /** 「f 加空格」开头搜文件（需求-1.x 第 21 节）：后面的字；不是搜文件时是 null */
 const fileText = (raw: string) => (/^f\s/i.test(raw) ? raw.slice(2).trim() : null);
 
+// ---------- 2FA（需求-1.x 第 46 节）：打 2fa 或账号名列出验证码，回车复制；按 2FA 的快捷键打开的直接列出（otpMode）----------
+
+/** 每次打开时读；有验证码过期了再读一次（otpAt 是读的时候） */
+let otps: OtpView[] = [];
+let otpAt = 0;
+/** 按 2FA 的快捷键打开的：只列 2FA */
+let otpMode = false;
+/** 2FA 快捷键打开的框里回车后粘回原来的地方（设置里的开关，默认关） */
+let otpPaste = false;
+/** 粘进来的图片里认出来的 2FA 二维码（按图片的 key） */
+const otpScans = new Map<string, OtpFound>();
+/** 打的字（otpauth:// 链接、一串密钥）认出来的 */
+let otpText: { v: string; f: OtpFound | null } | null = null;
+const otpLeft = (o: OtpView) => o.left_ms - (Date.now() - otpAt);
+async function loadOtps() {
+  const r = await api.listOtps().catch(() => null);
+  otps = r?.items ?? [];
+  otpAt = Date.now();
+}
+/** 像不像能认的 2FA：链接，或者一长串字母数字（真认不认交给 Rust） */
+const otpLike = (v: string) => /^otpauth(-migration)?:\/\//i.test(v) || (/^[A-Za-z2-7 ]{16,}$/.test(v) && /\d/.test(v));
+
 // ---------- 带着的图片（需求-1.x 第 42.6 节）：粘贴的截图、截图记下来的那张；回车时放进一条笔记 ----------
 
 let pics: { pic: Pic; url: string; key: string }[] = [];
@@ -114,10 +144,23 @@ function addPic(bytes: Uint8Array, mime: string) {
   pics.push({ pic: { bytes, mime, name: T.picName }, url: URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime })), key });
   paintPics();
   render();
+  // 是不是 2FA 的二维码（网站开 2FA 时给的、Google 验证器转移账号的）
+  void api.otpScan(bytes).then(
+    (f) => {
+      if (f && pics.some((p) => p.key === key)) {
+        otpScans.set(key, f);
+        render();
+      }
+    },
+    () => {},
+  );
 }
 
 function clearPics() {
-  pics.forEach((p) => URL.revokeObjectURL(p.url));
+  pics.forEach((p) => {
+    URL.revokeObjectURL(p.url);
+    otpScans.delete(p.key);
+  });
   pics = [];
   paintPics();
 }
@@ -210,7 +253,10 @@ function appSub({ it, why }: AppHit): string {
 function recHtml(i: number, v: string, parsed: ParsedItem[]): string {
   const rs = parsed.filter(isRem);
   const r = rs[0];
-  if (!r) return line(i, ico("rem", "bell"), esc(T.rec(v)), esc(T.noTime) + (useAI ? ` · ${esc(T.aiCheck)}` : ""));
+  if (!r) {
+    const why = noteWhy(v);
+    return line(i, ico("note", "notebook-pen"), esc(T.rec(v)), esc(T.note) + (why ? ` · ${esc(T.noteWhy[why])}` : ""));
+  }
   const tag = tagDef(r.tag);
   const place = r.only_on.length ? devices.find((d) => d.uid === r.only_on[0])?.name : "";
   const todo = r.due === NO_DATE;
@@ -231,9 +277,35 @@ function recHtml(i: number, v: string, parsed: ParsedItem[]): string {
   return line(i, ico("rem", todo ? "circle-check" : isRecurring(r.repeat) ? "repeat" : "bell"), esc(T.rec(r.title)), parts.join(" · "), hint, hint ? " tall" : "");
 }
 
+/** 一行 2FA：名字、账号、验证码、倒计时圈；最后 5 秒变橙色，写出下一个 */
+function otpLine(i: number, o: OtpView, hl: string) {
+  const left = otpLeft(o);
+  const soon = left <= OTP_SOON_MS;
+  const s = Math.max(1, Math.ceil(left / 1000));
+  const acct = o.acct ? `<small class="ac">${highlight(esc(o.acct), hl)}</small>` : "";
+  return `<div class="r otp" role="option" id="r${i}" data-i="${i}">${otpTile(o.name)}<div class="main"><div class="t">${highlight(esc(o.name), hl)}${acct}</div>
+    <div class="s${soon ? " soon" : ""}">${esc(soon ? T.otpSoon(s, fmtCode(o.next)) : T.otpLeft(s))}</div></div><span class="code${soon ? " soon" : ""}">${fmtCode(o.code)}</span>${otpRing(left, o.period)}
+    <span class="k"><kbd class="go">↵</kbd>${i < 9 ? `<kbd class="alt">${esc(T.alt(i + 1))}</kbd>` : ""}</span></div>`;
+}
+
+/** 「添加 2FA」那一行：一个的带着现在的验证码；转移账号的写几个；只有密钥的要写名字 */
+function otpAddLine(i: number, f: OtpFound) {
+  if (f.bare) return line(i, ico("otp", "shield-plus"), esc(T.otpAddBare), esc(T.otpAddBareSub));
+  const fresh = f.items.filter((x) => !x.exists);
+  const one = f.items.length === 1 && !f.skipped.length ? f.items[0] : null;
+  if (one && !one.exists) {
+    return `<div class="r otp" role="option" id="r${i}" data-i="${i}">${ico("otp", "shield-plus")}<div class="main"><div class="t">${esc(T.otpAdd(one.name, one.acct))}</div><div class="s">${esc(T.otpAddSub)}</div></div>
+      <span class="code">${fmtCode(one.code)}</span><span class="k"><kbd class="go">↵</kbd>${i < 9 ? `<kbd class="alt">${esc(T.alt(i + 1))}</kbd>` : ""}</span></div>`;
+  }
+  if (one) return line(i, ico("otp", "shield-check"), esc(T.otpAdd(one.name, one.acct)), esc(T.otpExists));
+  return line(i, ico("otp", "download"), esc(fresh.length ? T.otpAddMany(fresh.length) : T.otpAllExist(f.items.length)), esc(T.otpAddManySub(f.skipped)));
+}
+
 function rowHtml(row: Row, i: number, v: string, parsed: ParsedItem[]): string {
   const q = searchText(v);
   const hl = q ?? v;
+  if (row.kind === "otp") return otpLine(i, row.o, hl);
+  if (row.kind === "otpadd") return otpAddLine(i, row.f);
   if (row.kind === "app") return line(i, iconHtml(row.h.it, "ic"), markHit(row.h.it, hl), esc(appSub(row.h)), "", row.h.it.missing ? " gone" : "");
   if (row.kind === "note") {
     const n = row.n;
@@ -248,6 +320,7 @@ function rowHtml(row: Row, i: number, v: string, parsed: ParsedItem[]): string {
   }
   if (row.kind === "only" && pics.length && !v) return line(i, ico("note", "notebook-pen"), esc(T.picOnly), esc(T.picOnlySub));
   if (row.kind === "only") return line(i, ico("note", "notebook-pen"), esc(T.noteOnly), esc(T.noteOnlySub), "", "", "Tab");
+  if (row.kind === "astodo") return line(i, ico("rem", "circle-check"), esc(T.asTodo), esc(T.asTodoSub), "", "", "Tab");
   if (row.kind === "calc") return line(i, ico("calc", "calculator"), esc(row.c.value === null ? T.calcBad : `= ${row.c.shown}`), esc(row.c.expr), "", " big");
   if (row.kind === "web") return line(i, ico("web", "search"), esc(T.webSearch(row.w.k.name, row.w.q)), esc(T.webSub(row.w.q)));
   if (row.kind === "file") {
@@ -282,8 +355,9 @@ function render() {
   const fq = q === null ? fileText(inp.value) : null;
   // 「关键字 + 空格」：带着空格看，只打关键字时不算
   const web = q === null && fq === null ? webHit(inp.value, webKeys) : null;
-  const mode =
-    q !== null
+  const mode = otpMode
+    ? `<span class="mode">${icon("shield-check")}${esc(T.otp)}</span>`
+    : q !== null
       ? `<span class="mode">${icon("search")}${esc(T.search)}</span>`
       : fq !== null
         ? `<span class="mode">${icon("folder")}${esc(T.files)}</span>`
@@ -292,14 +366,34 @@ function render() {
           : "";
   right.innerHTML = `${mode}<button class="qset" id="qset" tabindex="-1" title="${esc(T.settings)}" aria-label="${esc(T.settings)}">${icon("settings")}</button>`;
   appFirst = false;
+  // 按 2FA 的快捷键打开的：只列 2FA，打字筛
+  if (otpMode) return renderOtps(v);
+  // 粘的截图里认出了 2FA 的二维码：第一行「添加 2FA」
+  const scanned = pics.map((p) => otpScans.get(p.key)).find((f) => !!f);
+  const picNote = picsEl.querySelector(".qpicnote");
+  if (picNote) picNote.textContent = scanned ? T.otpPicNote : T.picNote;
   // 只有图片、还没写字：回车就存成一条带图的笔记
   if (!v && pics.length) {
-    rows = [{ kind: "only" }];
+    rows = scanned ? [{ kind: "otpadd", f: scanned }, { kind: "only" }] : [{ kind: "only" }];
     sel = 0;
     body.innerHTML = `<div class="sep"></div>${listHtml("", [])}`;
     return paint();
   }
   if (!v) return renderEmpty();
+  // 打 2fa、otp、验证码：列出全部 2FA
+  if (isOtpKey(v)) return renderOtps("");
+  // 打（粘）的是 otpauth:// 链接、一串密钥：交给 Rust 认，认出来第一行「添加 2FA」
+  if (otpLike(v) && otpText?.v !== v) {
+    otpText = { v, f: null };
+    void api.otpRecognize(v).then(
+      (f) => {
+        otpText = { v, f };
+        if (f && inp.value.trim() === v) render();
+      },
+      () => {},
+    );
+  }
+  const typedOtp = otpText?.v === v ? otpText.f : null;
   if (!notes) loadNotes();
   pinSel = -1;
   let html: string;
@@ -334,15 +428,16 @@ function render() {
     html = listHtml(v, parseLocal(v, new Date(), devices));
   } else {
     const parsed = parseLocal(v, new Date(), devices);
-    const hasTime = parsed.some(isRem);
+    // 写了时间的才算（没写时间的一句话现在也是待办，拿它认「像一句话」的话，打程序名也会当成要记下来）
+    const hasTime = parsed.some(timed);
     vague = !!parsed.find(isRem)?.guess;
     const apps = rank(v, shown(), cfg, stats, MAX_APPS).map((h): Row => ({ kind: "app", h }));
     const found = v.length >= 2 ? findNotes(v, false, 3) : [];
     const strong = apps[0]?.kind === "app" && apps[0].h.score >= 80;
     const sentence = hasTime || v.length >= 12 || (/\s/.test(v) && !strong);
     const rec: Row = { kind: "rec" };
-    // 「只记成笔记」：认出了时间才有（没时间的本来就存成笔记）；开着 AI 时像一句话也给，AI 可能会设成提醒
-    const only: Row[] = hasTime || (useAI && sentence) ? [{ kind: "only" }] : [];
+    // 按 Tab 换另一种（需求-1.x 第 47.1 节）：记成待办的换「只记成笔记」，照规则存成笔记的换「记成待办」
+    const only: Row[] = parsed.some(isRem) ? (sentence ? [{ kind: "only" }] : []) : noteWhy(v) ? [{ kind: "astodo" }] : [];
     // 像程序名：程序在前；短短几个字、对上了笔记标题：笔记在前；像一句话：记下来在前，「只记成笔记」排第二
     rows =
       strong && !sentence
@@ -352,12 +447,28 @@ function render() {
           : [rec, ...only, ...found, ...apps.slice(0, 2)];
     // 算式：结果排第一行。认出了时间的（2026-03-05、3/5）是日期，不当算式
     const c = calcOn && !hasTime ? calc(v) : null;
-    if (c) rows = [{ kind: "calc", c }, ...rows.filter((r) => r.kind !== "only")];
+    if (c) rows = [{ kind: "calc", c }, ...rows.filter((r) => r.kind !== "only" && r.kind !== "astodo")];
+    // 2FA：账号名对上的放最前（像一句话时不放）；认出来是 2FA 链接、密钥、二维码的，「添加 2FA」在最前
+    const otpRows = !sentence && v.length >= 2 ? otpQuickOrder(otps.filter((o) => otpHit(o, v))).slice(0, 3).map((o): Row => ({ kind: "otp", o })) : [];
+    const add = typedOtp ?? scanned;
+    rows = [...(add ? [{ kind: "otpadd", f: add } as Row] : []), ...otpRows, ...rows];
     appFirst = strong && !sentence && rows[0]?.kind === "app";
     html = listHtml(v, parsed);
   }
   sel = Math.min(sel, Math.max(0, rows.length - 1));
   body.innerHTML = `<div class="sep"></div>${html}`;
+  paint();
+}
+
+/** 只列 2FA：按 2FA 的快捷键打开的，或者打了 2fa、otp、验证码 */
+function renderOtps(q: string) {
+  pinSel = -1;
+  rows = otpQuickOrder(otps)
+    .filter((o) => !q || otpHit(o, q))
+    .map((o): Row => ({ kind: "otp", o }));
+  sel = Math.min(sel, Math.max(0, rows.length - 1));
+  const none = `<div class="qempty plain">${esc(otps.length ? T.otpNoHit(q) : T.otpNone)}</div>`;
+  body.innerHTML = `<div class="sep"></div>${rows.length ? listHtml(q, []) : none}`;
   paint();
 }
 
@@ -446,7 +557,13 @@ function footer() {
   const v = inp.value.trim();
   const row = rows[sel];
   const move = rows.length > 1 ? k(["↑", "↓"], K.pick) : "";
-  if (!v && pinSel >= 0) {
+  if (row?.kind === "otp") {
+    ft.innerHTML = k(["↵"], otpMode && otpPaste ? K.otpPaste : K.otpCopy) + move + k(["Esc"], K.close);
+  } else if (row?.kind === "otpadd") {
+    ft.innerHTML = k(["↵"], K.otpAdd) + move + k(["Esc"], K.close);
+  } else if (otpMode) {
+    ft.innerHTML = k(["Esc"], K.close);
+  } else if (!v && pinSel >= 0) {
     ft.innerHTML = k(["↵", K.space], K.open) + k(rowStarts.length > 1 ? ["←", "→", "↑", "↓"] : ["←", "→"], K.pick) + k(["Esc"], K.close);
   } else if (!v) {
     ft.innerHTML = (recents.length ? k(["Alt", `1–${Math.min(recents.length, 9)}`], K.pins) + k(["←", "→"], K.pick) : "") + k(["?"], K.searchPrefix) + k(["f", K.space], K.filePrefix) + k(["Esc"], K.close);
@@ -461,12 +578,12 @@ function footer() {
     const open = spaceNow() ? `<span>${kbd("↵")}<kbd class="new">${esc(K.space)}</kbd>${esc(K.open)}</span>` : k(["↵"], K.open);
     ft.innerHTML = open + (canAdmin(it) ? k(["Ctrl", "↵"], K.admin) : "") + (canDir(it) ? k(["Shift", "↵"], K.dir) : "") + k([K.rightClick], K.more);
   } else if (row?.kind === "rec") {
-    const hasOnly = rows.some((r) => r.kind === "only");
+    const alt = rows.find((r) => r.kind === "only" || r.kind === "astodo");
     ft.innerHTML = vague
       ? k(["↵"], K.saveVague) + `<span>${esc(K.vagueTip)}</span>`
-      : k(["↵"], K.save) + (hasOnly ? k(["Tab"], K.noteOnly) : "") + move;
-  } else if (row?.kind === "only") {
-    ft.innerHTML = k(["↵"], K.noteOnly) + k(["Tab"], K.save) + move;
+      : k(["↵"], K.save) + (alt ? k(["Tab"], alt.kind === "astodo" ? K.asTodo : K.noteOnly) : "") + move;
+  } else if (row?.kind === "only" || row?.kind === "astodo") {
+    ft.innerHTML = k(["↵"], row.kind === "astodo" ? K.asTodo : K.noteOnly) + k(["Tab"], K.save) + move;
   } else if (row?.kind === "calc") {
     ft.innerHTML = (row.c.value !== null ? k(["↵"], K.copy) : "") + move + k(["Esc"], K.close);
   } else if (row?.kind === "web") {
@@ -527,8 +644,8 @@ async function openWeb(w: WebHit) {
   }
 }
 
-/** 记下来；asNote 时只记成笔记 */
-async function save(asNote = false) {
+/** 记下来；asNote 时只记成笔记，"todo" 时整句记成待办 */
+async function save(asNote: boolean | "todo" = false) {
   const typed = inp.value.trim();
   if ((!typed && !pics.length) || busy) return;
   // 只有截图没写字：存成一条笔记，标题「截图」
@@ -615,11 +732,89 @@ function run(i: number, how: "open" | "admin" | "dir" = "open") {
   if (row.kind === "app") return launch(row.h.it, how);
   if (row.kind === "rec") return save();
   if (row.kind === "only") return save(true);
+  if (row.kind === "astodo") return save("todo");
   if (row.kind === "calc") return copyCalc(row.c);
   if (row.kind === "web") return openWeb(row.w);
   if (row.kind === "file") return fileAct(row.f, how === "dir" ? "dir" : "open");
+  if (row.kind === "otp") return copyOtp(row.o);
+  if (row.kind === "otpadd") return addOtp(row.f);
   return openHit(row);
 }
+
+/** 回车复制验证码：框缩成一行「复制了 GitHub 的验证码」。2FA 快捷键打开的、设置里开了粘回去：收起，替你按 Ctrl + V */
+async function copyOtp(o: OtpView) {
+  const paste = otpMode && otpPaste;
+  try {
+    await api.copyOtp(o.id, paste);
+  } catch (err) {
+    return say(T.otpFail(errText(err)), "err");
+  }
+  if (paste) return close();
+  showDone(T.otpCopied(o.name), T.otpCopiedSub);
+}
+
+/** 加认出来的 2FA。只有一串密钥的，到主窗口 2FA 页里写名字 */
+async function addOtp(f: OtpFound) {
+  if (f.bare) {
+    await api.openMainNav("otp", undefined, undefined, "add", undefined, f.items[0]?.secret ?? "");
+    return close();
+  }
+  const fresh = f.items.filter((x) => !x.exists);
+  if (!fresh.length) return say(T.otpAllExist(f.items.length));
+  let r: OtpAdded;
+  try {
+    r = await api.addOtps(fresh);
+  } catch (err) {
+    return say(T.otpFail(errText(err)), "err");
+  }
+  // 二维码截图不用再存成笔记
+  clearPics();
+  otpText = null;
+  inp.value = "";
+  await loadOtps();
+  showOtpAdded(fresh, r);
+}
+
+/** 加好了：带着现在的验证码（网站要确认时用），问一句恢复码记了没有。不自己消失，点别处、Esc 收起 */
+function showOtpAdded(items: OtpPreview[], r: OtpAdded) {
+  const one = items.length === 1 ? items[0] : null;
+  const id = one ? r.ids[0] : undefined;
+  const title = one ? T.otpAdded(one.name) : T.otpAddedMany(r.ids.length, r.skipped);
+  // 认的时候算的验证码可能已经换了，用刚加好的那个现在的
+  const code = otps.find((o) => o.id === id)?.code ?? one?.code ?? "";
+  savedEl.innerHTML = `<span class="cat mascot play">${cat("happy")}</span><span class="nocat">${icon("check")}</span><div class="m"><b>${esc(title)}</b>
+    ${one && code ? `<p>${esc(T.otpConfirm(fmtCode(code)))}</p>` : ""}<p>${esc(T.otpRecovery)}</p>
+    <div class="acts">${id ? `<button class="btn sm" data-ocopy="${id}">${icon("copy")}${esc(T.otpCopyCode)}</button>` : ""}<button class="btn sm pri" data-onote="${esc(one?.name ?? T.otp)}">${icon("notebook-pen")}${esc(T.otpToNote)}</button><button class="btn sm ghost" data-oclose>${esc(T.otpLater)}</button></div></div>`;
+  card.hidden = true;
+  savedEl.hidden = false;
+  replay(savedEl);
+}
+
+savedEl.addEventListener("click", async (e) => {
+  const el = e.target as HTMLElement;
+  const c = el.closest<HTMLButtonElement>("[data-ocopy]");
+  if (c) {
+    try {
+      await api.copyOtp(Number(c.dataset.ocopy));
+      c.disabled = true;
+      c.innerHTML = `${icon("check")}${esc(T.otpCopiedShort)}`;
+    } catch (err) {
+      c.textContent = T.otpFail(errText(err));
+    }
+    return;
+  }
+  const n = el.closest<HTMLElement>("[data-onote]");
+  if (n) {
+    try {
+      const note = await api.saveNote(newNote({ title: T.otpNoteTitle(n.dataset.onote ?? "") }));
+      await api.openNoteWindow(note.id);
+    } catch {
+      /* 记不上就算了，主窗口里能自己记 */
+    }
+    return close();
+  }
+  if (el.closest("[data-oclose]")) close();
+});
 
 // ---------- 右键菜单：放到常用里（这里空着时那一排和桌面组件上都有）、起别名、不显示 ----------
 
@@ -870,25 +1065,28 @@ inp.addEventListener("keydown", (e) => {
     e.preventDefault();
     return void run(sel, "open");
   }
-  // Alt + 数字：空着时打开常用里的第几个，打了字时执行第几行
+  // 输入框空着、没带图、不是 2FA 快捷键打开的：下面是常用的那几排
+  const blank = !inp.value.trim() && !pics.length && !otpMode;
+  // Alt + 数字：空着时打开常用里的第几个，打了字（或带着图）时执行第几行
   if (e.altKey && /^Digit[1-9]$/.test(e.code)) {
     e.preventDefault();
     const n = Number(e.code.slice(5)) - 1;
-    if (!inp.value.trim()) {
+    if (blank) {
       if (recents[n]) launch(recents[n]);
     } else run(n);
     return;
   }
-  if (!inp.value.trim()) return emptyKey(e);
+  // 只带着图、还没写字时，回车是「存成笔记」那一行（以前这里当成空着，回车就关掉了，图也丢了）
+  if (blank) return emptyKey(e);
   if ((e.key === "ArrowDown" || e.key === "ArrowUp") && rows.length) {
     e.preventDefault();
     sel = (sel + (e.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length;
     arrowPicked = true;
     paint();
   } else if (e.key === "Tab") {
-    // Tab：跳到「只记成笔记」，再按一次回到「记下来」
+    // Tab：跳到另一种（「只记成笔记」或「记成待办」），再按一次回到「记下来」
     e.preventDefault();
-    const only = rows.findIndex((r) => r.kind === "only");
+    const only = rows.findIndex((r) => r.kind === "only" || r.kind === "astodo");
     const rec = rows.findIndex((r) => r.kind === "rec");
     const to = only >= 0 && sel !== only ? only : rec;
     if (to >= 0) {
@@ -964,6 +1162,8 @@ function clear() {
   pinSel = -1;
   notes = null;
   loadingNotes = null;
+  otpMode = false;
+  otpText = null;
 }
 
 function applySettings(s: Settings | null) {
@@ -975,6 +1175,7 @@ function applySettings(s: Settings | null) {
   calcOn = s?.calc ?? true;
   spaceOn = s?.flash_space ?? false;
   webKeys = s?.web_keys ?? [];
+  otpPaste = s?.otp_paste ?? false;
 }
 
 async function reset() {
@@ -989,17 +1190,27 @@ async function reset() {
   }
   stage.classList.remove("gone");
   replay(card);
-  const [s, devs, pickedText, st, rs] = await Promise.all([
+  const [s, devs, pickedText, st, rs, otpKey] = await Promise.all([
     api.getSettings().catch(() => null),
     api.listDevices().catch(() => []),
     api.takeFlashText().catch(() => null),
     api.launcherStats().catch(() => EMPTY_STATS),
     api.listReminders().catch(() => []),
+    api.takeFlashOtp().catch(() => false),
+    loadOtps(),
   ]);
   applySettings(s);
   devices = devs;
   stats = st;
   rems = rs;
+  // 按的是 2FA 的快捷键：输入框空着，只列 2FA（没写完的字、选中的字都不带进来）
+  otpMode = otpKey;
+  inp.placeholder = otpMode ? T.otpHint : T.placeholder;
+  if (otpMode) {
+    inp.value = "";
+    render();
+    return inp.focus();
+  }
   // 这次按快捷键前在别的程序里选中了文字（多行合成一行，主窗口点「搜索」带来的 ? 也是）就用这次的；没有的话，上次没写完的放回去
   const text = pickedText || kept;
   if (text && !inp.value) {
@@ -1078,6 +1289,14 @@ inp.placeholder = T.placeholder;
 inp.setAttribute("aria-label", T.inputLabel);
 
 listen("flash-open", () => reset());
+// 2FA 改了（主窗口里加的、别的电脑同步来的）：重新读，开着的时候跟着变
+listen("data-changed", () => void loadOtps().then(() => !busy && !saved && !stage.classList.contains("gone") && render()));
+// 2FA 的倒计时每秒走；有验证码过期了重新读
+setInterval(() => {
+  if (stage.classList.contains("gone") || card.hidden || busy || !rows.some((r) => r.kind === "otp")) return;
+  if (otps.some((o) => otpLeft(o) <= 0)) void loadOtps().then(render);
+  else render();
+}, 1000);
 // 按快捷键前在别的程序里选中的文字，复制得慢的随后才到（见 lib.rs open_flash）；已经开始打字了就不管
 listen<string>("flash-text", ({ payload }) => {
   // 放回来的上次没写完的、还没动过：换成这次选中的

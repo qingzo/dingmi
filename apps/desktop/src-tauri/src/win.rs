@@ -353,20 +353,43 @@ const QNOTE_W: f64 = 488.0;
 /// 开场白、收尾：卡片宽 420，两边各 28 留给阴影（U5）
 const CARD_W: f64 = 476.0;
 
+/// 快捷框网页最近一次回话的时间（毫秒）：打开时网页会来取选中的文字（take_flash_text）
+static FLASH_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn flash_seen() {
+    FLASH_SEEN.store(chrono::Local::now().timestamp_millis(), Ordering::Relaxed);
+}
+
 pub fn toggle_flash(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("flash") {
         if w.is_visible().unwrap_or(false) {
+            crate::diag::log("快捷键", "快捷框开着，收起");
             let _ = w.hide();
         } else {
             place_flash(app, &w);
             reveal(&w);
             let _ = w.emit_to("flash", "flash-open", ());
             crate::launcher::refresh_if_old(app);
+            check_flash(w);
         }
         return;
     }
+    crate::diag::log("快捷键", "快捷框还没建好，现在建");
     // 还没建好（一般启动时就建好了）：先藏着建，网页准备好后自己显示（flash.ts）
     build_flash(app, "flash.html#open");
+}
+
+/// 显示快捷框后过 1.5 秒核对一下：窗口是不是真的显示着、网页有没有回话。不对就记进日志（有时叫不出快捷框，需求-1.x 第 47 节）
+fn check_flash(w: WebviewWindow) {
+    let asked = chrono::Local::now().timestamp_millis();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let visible = w.is_visible().unwrap_or(false);
+        let answered = FLASH_SEEN.load(Ordering::Relaxed) >= asked;
+        if !visible || !answered {
+            crate::diag::log("快捷键", format!("快捷框没出来：窗口{}显示着，网页{}回话", if visible { "" } else { "没" }, if answered { "" } else { "没" }));
+        }
+    });
 }
 
 /// 启动时先把快捷框藏着建好，按快捷键时只要显示出来，不用等网页加载

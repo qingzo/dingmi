@@ -1,6 +1,6 @@
 // 提醒编辑里"重复"那一栏 0.2 加的几种（每几周、每年、每月第几个周几、每年农历）：电脑和手机的编辑界面共用
 import { LUNAR_MONTHS, lunarDayName, toLunar } from "./lunar";
-import { nthOf, weekday } from "./recur";
+import { LAST_DAY, monthdaysText, monthlyRule, nextAfter, nthOf, weekday } from "./recur";
 import type { Repeat, RepeatKind } from "./types";
 
 export const REPEAT_KINDS: [RepeatKind, string][] = [
@@ -58,4 +58,75 @@ export function readRepeatExtras(root: ParentNode, kind: string): Partial<Repeat
     default:
       return {};
   }
+}
+
+// ---------- 每月几号：能选好几天（需求-1.x 第 47.4 节，#8） ----------
+
+/** 这条规则现在选了哪几天：好几天的看 monthdays，一天的看 monthday（没填用开始日期），每月最后一天是 32 */
+export function pickedMonthdays(r: Repeat, due: Date): number[] {
+  if (r.kind === "month_last") return [LAST_DAY];
+  if (r.monthdays?.length) return [...r.monthdays];
+  return [r.monthday || due.getDate()];
+}
+
+const mdCell = (d: number, on: boolean) => `<button type="button" class="mdcell${d === LAST_DAY ? " last" : ""}" data-md="${d}" aria-pressed="${on}">${d === LAST_DAY ? "最后一天" : d}</button>`;
+
+/** 1–31 号和「最后一天」的格子，点一下选一天，按住 Shift 点选一段；下面一句话写选了哪几天、接下来几次 */
+export function monthGridHtml(picked: number[], id = "ed-mgrid", tip = "点一下选一天，再点取消；按住 Shift 点，选一段"): string {
+  const cells = Array.from({ length: 31 }, (_, i) => mdCell(i + 1, picked.includes(i + 1))).join("") + mdCell(LAST_DAY, picked.includes(LAST_DAY));
+  return `<div class="mgrid" id="${id}">${cells}</div><div class="mtip">${tip}</div><div class="msum" id="${id}-sum"></div>`;
+}
+
+/** 格子里选了的几天 */
+export function readMonthGrid(root: ParentNode, id = "ed-mgrid"): number[] {
+  return [...root.querySelectorAll<HTMLElement>(`#${id} [data-md][aria-pressed="true"]`)].map((b) => Number(b.dataset.md));
+}
+
+/** 「每月 1–10 号、15 号 · 接下来：12 月 5 日、12 月 6 日、12 月 7 日」；一天都没选时提示 */
+export function monthGridSummary(picked: number[], due: Date, now = new Date()): string {
+  const mr = monthlyRule(picked);
+  if (!mr) return "还没选日子，至少选一天";
+  const rule = { kind: mr.kind, days: [], monthday: mr.monthday, every: 0, monthdays: mr.monthdays };
+  const out: string[] = [];
+  let after = now;
+  for (let i = 0; i < 3; i++) {
+    const n = nextAfter(rule, due, after);
+    if (!n) break;
+    out.push(`${n.getMonth() + 1} 月 ${n.getDate()} 日`);
+    after = n;
+  }
+  const what = mr.kind === "month_last" ? "每月最后一天" : `每月 ${monthdaysText(mr.monthdays.length ? mr.monthdays : [mr.monthday])}`;
+  return `${what}${out.length ? ` · 接下来：${out.join("、")}` : ""}`;
+}
+
+/** 格子点了：Shift 点从上次点的那天选到这天，别的点一下换一下。改完调 changed */
+export function bindMonthGrid(root: ParentNode, due: () => Date, changed: () => void, id = "ed-mgrid") {
+  const grid = root.querySelector<HTMLElement>(`#${id}`);
+  const sum = root.querySelector<HTMLElement>(`#${id}-sum`);
+  if (!grid) return;
+  const show = () => {
+    if (sum) sum.textContent = monthGridSummary(readMonthGrid(root, id), due());
+  };
+  grid.addEventListener("click", (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>("[data-md]");
+    if (!b) return;
+    const d = Number(b.dataset.md);
+    const anchor = Number(grid.dataset.anchor) || 0;
+    if (e.shiftKey && anchor && anchor !== d) {
+      const [lo, hi] = anchor < d ? [anchor, d] : [d, anchor];
+      grid.querySelectorAll<HTMLElement>("[data-md]").forEach((c) => {
+        const x = Number(c.dataset.md);
+        if (x >= lo && x <= hi) c.setAttribute("aria-pressed", "true");
+      });
+    } else b.setAttribute("aria-pressed", String(b.getAttribute("aria-pressed") !== "true"));
+    grid.dataset.anchor = String(d);
+    show();
+    changed();
+  });
+  show();
+}
+
+/** 读出每月几号那一块要存的：kind（monthly，只选了最后一天的是 month_last）、monthday、monthdays；一天都没选回 null */
+export function readMonthly(root: ParentNode, id = "ed-mgrid"): Pick<Repeat, "kind" | "monthday" | "monthdays"> | null {
+  return monthlyRule(readMonthGrid(root, id));
 }

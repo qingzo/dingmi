@@ -429,7 +429,11 @@ function build(state: EditorState, focused: boolean, ver: number): Live {
     else if (s.k === "swap") r.push(Decoration.replace({ widget: widget(s.w, ver) }).range(s.from, s.to));
     else if (s.k === "block") r.push(Decoration.replace({ widget: widget(s.w, ver), block: true }).range(s.from, s.to));
     else if (s.k === "after") r.push(Decoration.widget({ widget: widget(s.w, ver), block: true, side: 1 }).range(s.at));
-    else if (s.k === "todo" && !s.done && s.text && conf.onTodoRemind) r.push(Decoration.widget({ widget: new TodoW(conf.todoReminder?.(s.text) ?? null), side: 1 }).range(s.at));
+    // 笔记里的待办不再新设提醒（需求-1.x 第 47.1 节）：只给以前设过的显示时间、能改
+    else if (s.k === "todo" && !s.done && s.text && conf.onTodoRemind) {
+      const when = conf.todoReminder?.(s.text) ?? null;
+      if (when) r.push(Decoration.widget({ widget: new TodoW(when), side: 1 }).range(s.at));
+    }
   }
   // 光标所在的那一段：淡淡的底色
   const sel = state.selection.main;

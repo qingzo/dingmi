@@ -19,6 +19,63 @@ export interface Note {
 export interface Trash {
   reminders: Reminder[];
   notes: Note[];
+  /** 删掉的 2FA（需求-1.x 第 46 节） */
+  otps: OtpTrash[];
+}
+
+// ---------- 2FA（需求-1.x 第 46 节）：密钥只在 Rust 那边，列表里只有算好的验证码 ----------
+
+export interface OtpView {
+  id: number;
+  name: string;
+  acct: string;
+  digits: number;
+  period: number;
+  pinned: boolean;
+  pos: number;
+  /** 这台电脑上最近一次复制的时间 */
+  used_at: string | null;
+  code: string;
+  /** 下一个验证码 */
+  next: string;
+  /** 这个验证码还能用几毫秒（取列表时算的） */
+  left_ms: number;
+}
+export interface OtpList {
+  items: OtpView[];
+  /** 电脑时间比服务器快几秒（慢是负的），没对过是 null */
+  clock_off: number | null;
+}
+/** 要加的一个（手填的、认出来的） */
+export interface NewOtp {
+  name: string;
+  acct: string;
+  secret: string;
+  digits: number;
+  period: number;
+  algo: string;
+}
+/** 认出来、还没加的：带着现在的验证码，exists 是已经有了 */
+export interface OtpPreview extends NewOtp {
+  code: string;
+  exists: boolean;
+}
+export interface OtpFound {
+  items: OtpPreview[];
+  /** 认不了的（按次数的、Steam 这类）的名字 */
+  skipped: string[];
+  /** 只有一串密钥，要先写名字 */
+  bare: boolean;
+}
+export interface OtpAdded {
+  ids: number[];
+  skipped: number;
+}
+export interface OtpTrash {
+  id: number;
+  name: string;
+  acct: string;
+  deleted_at: string;
 }
 
 export interface Settings {
@@ -26,6 +83,10 @@ export interface Settings {
   hk_qnote: string;
   hk_main: string;
   hk_focus: string;
+  /** 打开 2FA 的快捷键，空着是不用（只属于这台电脑） */
+  hk_otp: string;
+  /** 2FA 快捷键弹出来的框里回车后直接粘回原来的地方（默认关，只属于这台电脑） */
+  otp_paste: boolean;
   ai_base: string;
   ai_model: string;
   ai_key: string;
@@ -58,12 +119,6 @@ export interface Settings {
   tags: TagDef[];
   /** 笔记的分类，几台电脑共用 */
   note_cats: TagDef[];
-  /** 提醒加图片时新建的笔记放进哪个笔记分类，空着是不分类（需求-1.x 第 45 节），几台电脑共用 */
-  pic_cat: string;
-  /** 「全部」里也显示 pic_cat 里的笔记，默认不显示 */
-  pic_cat_all: boolean;
-  /** 升级时搬进「提醒附图」几篇，笔记本顶上说一声，点了「知道了」清零（只属于这台电脑） */
-  pic_cat_moved: number;
   /** 桌面组件（只属于这台电脑） */
   widget: boolean;
   /** 桌面组件里不显示的几块：next / today / toread / pins / input */
@@ -128,8 +183,17 @@ export interface WebKey {
 /** 内置风格：warm 暖云母 / simple 简洁 / calm 安静 */
 export type LookStyle = "warm" | "simple" | "calm";
 
-/** 启动器里能打开的：app 开始菜单里的程序 / store 微软商店应用 / desk 桌面上的快捷方式 / 自己加的 folder、file、link */
-export type LaunchKind = "app" | "store" | "desk" | "folder" | "file" | "link";
+/** 启动器里能打开的：app 开始菜单里的程序 / store 微软商店应用 / desk 桌面上的快捷方式 / 自己加的 folder、file、link /
+ *  scan 扫描的文件夹里找到的程序、快捷方式（需求-1.x 第 47.3 节） */
+export type LaunchKind = "app" | "store" | "desk" | "folder" | "file" | "link" | "scan";
+
+/** 一个扫描的文件夹找到了什么：found 是文件夹还在；got 收了的程序名；skipped 没收的文件名（卸载、安装、更新这类） */
+export interface DirScan {
+  dir: string;
+  found: boolean;
+  got: string[];
+  skipped: string[];
+}
 
 export interface LaunchItem {
   id: string;
@@ -160,6 +224,8 @@ export interface LaunchConfig {
   hidden: string[];
   /** 关掉的来源：start / store / desktop */
   off: string[];
+  /** 扫描的文件夹：里面的程序往下找 3 层；新加的要是刚用 pickPath 选的。程序那边总会给，别处拼的空配置可以不写 */
+  dirs?: string[];
 }
 
 /** 用过几次、最后一次（毫秒）、打什么字时开的是哪个 */
@@ -387,6 +453,8 @@ export interface Exported {
   attachments: number;
   /** 不在这台电脑上、也没能下载下来的附件 */
   missing: string[];
+  /** 带上了几个 2FA（勾了「带上 2FA 密钥」时） */
+  otps: number;
 }
 
 /** 导出进度（export-progress 事件）：download 先下载缺的文件 / pack 打包 */
@@ -507,7 +575,7 @@ export const newNote = (p: Partial<Note> = {}): Note => ({
   ...p,
 });
 
-export type TrashKind = "reminder" | "note";
+export type TrashKind = "reminder" | "note" | "otp";
 
 /** 检查更新的状态（update.rs） */
 export interface UpdateStatus {
@@ -606,6 +674,25 @@ export const api = {
   everythingOpenTheirs: () => invoke<void>("everything_open_theirs"),
   /** 笔记关联一条提醒（需求-1.x 第 42.2 节） */
   linkNoteReminder: (id: number, reminderId: number) => invoke<void>("link_note_reminder", { id, reminderId }),
+  // 待办自己带的图片（需求-1.x 第 47.1 节）。一条待办有哪些图片看 Reminder.pics（附件的文件名，用 attachmentSrc 显示）
+  /** 给待办加一张图片（粘贴的、选的文件）；这条待办已经有一样的就不重复存，回已经有的文件名 */
+  addReminderPic: (bytes: Uint8Array, mime: string, reminderUid: string, name = "") =>
+    invoke<string>("reminder_add_pic", bytes, { headers: { "x-mime": mime, "x-reminder": reminderUid, "x-name": encodeURIComponent(name) } }),
+  /** 先存好的图片（saveAttachment 存的、noteUid 给空）挂到待办上 */
+  attachReminderPics: (files: string[], reminderUid: string) => invoke<void>("reminder_attach_pics", { files, reminderUid }),
+  /** 待办上去掉一张图片（直接彻底删除，不进回收站） */
+  dropReminderPic: (file: string) => invoke<void>("reminder_drop_pic", { file }),
+  /** 提醒转成笔记：标题、正文、笔记分类由界面给，图片接在正文后面跟着进笔记，待办进回收站。撤销：undoConvert(true, 待办 id, 笔记 id) */
+  reminderToNote: (id: number, title: string, body: string, tag: string | null) => invoke<Note>("reminder_to_note", { id, title, body, tag }),
+  /** 笔记转成待办（需求-1.x 第 47.1 节第 4 条）：标题、正文去掉图片做补充说明、没定时间，附件跟着走，笔记进回收站。
+   *  tag 是待办分类（同名的对上，界面算）。撤销：undoConvert(false, 待办 id, 笔记 id) */
+  noteToReminder: (id: number, tag: string | null) => invoke<Reminder>("note_to_reminder", { id, tag }),
+  /** 撤销上面两种转换（toNote 为 true 撤销「转成笔记」）：附件搬回去、新建的那条彻底删掉、原来的从回收站回来 */
+  undoConvert: (toNote: boolean, reminderId: number, noteId: number) => invoke<void>("undo_convert", { toNote, reminderId, noteId }),
+  /** 升级时「提醒附图」里搬回待办的有几篇（待办页顶上说一声；0 不用说） */
+  todoPicsTip: () => invoke<number>("todo_pics_tip"),
+  /** 点了「知道了」 */
+  todoPicsTipClear: () => invoke<void>("todo_pics_tip_clear"),
   /** 在单独的窗口里编辑这条笔记（已经开着就切到前面） */
   openNoteWindow: (id: number) => invoke<void>("open_note_window", { id }),
   /** 哪些笔记开着单独的编辑窗口 */
@@ -713,7 +800,8 @@ export const api = {
   /** 导出全部：默认存到哪、换个位置（取消时为 null）、导出 */
   exportDefault: () => invoke<string>("export_default"),
   exportPick: (path: string) => invoke<string | null>("export_pick", { path }),
-  exportAll: (path: string) => invoke<Exported>("export_all", { path }),
+  /** withOtp：带上 2FA 的明文密钥（需求-1.x 第 46 节） */
+  exportAll: (path: string, withOtp = false) => invoke<Exported>("export_all", { path, withOtp }),
   /** 在资源管理器里打开所在文件夹 */
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
   /** 导出诊断信息：先把要放进去的几样写好列出来，再打成 zip 放到桌面（回 zip 的位置） */
@@ -763,6 +851,28 @@ export const api = {
   openFlashSearch: () => invoke<void>("open_flash_search"),
   /** 闪念输入打开时，取走按快捷键时从别的程序带过来的选中文字 */
   takeFlashText: () => invoke<string | null>("take_flash_text"),
+  /** 2FA（需求-1.x 第 46 节） */
+  listOtps: () => invoke<OtpList>("list_otps"),
+  otpRecognize: (text: string) => invoke<OtpFound | null>("otp_recognize", { text }),
+  /** 截图里有没有 2FA 的二维码 */
+  otpScan: (bytes: Uint8Array) => invoke<OtpFound | null>("otp_scan", bytes),
+  addOtps: (items: NewOtp[]) => invoke<OtpAdded>("add_otps", { items }),
+  renameOtp: (id: number, name: string, acct: string) => invoke<void>("rename_otp", { id, name, acct }),
+  pinOtp: (id: number, pinned: boolean) => invoke<void>("pin_otp", { id, pinned }),
+  reorderOtps: (ids: number[]) => invoke<void>("reorder_otps", { ids }),
+  deleteOtp: (id: number) => invoke<void>("delete_otp", { id }),
+  /** 复制验证码，回账号名；paste：快捷框收起后按一下 Ctrl + V */
+  copyOtp: (id: number, paste = false) => invoke<string>("copy_otp", { id, paste }),
+  /** 查看密钥（需求-1.x 第 46.4 节）：确认过以后才调，一次只给一个账号 */
+  otpSecret: (id: number) => invoke<{ name: string; acct: string; secret: string; uri: string }>("otp_secret", { id }),
+  /** 复制密钥（uri 为 true 时复制整个 otpauth:// 链接）：不进剪贴板历史，20 秒后清掉 */
+  copyOtpSecret: (id: number, uri = false) => invoke<void>("copy_otp_secret", { id, uri }),
+  /** 快捷框是不是按 2FA 快捷键打开的 */
+  takeFlashOtp: () => invoke<boolean>("take_flash_otp"),
+  /** 用密码锁好存一份 2FA 备份；取消时为 null */
+  otpBackupExport: (password: string) => invoke<string | null>("otp_backup_export", { password }),
+  otpBackupPick: () => invoke<string | null>("otp_backup_pick"),
+  otpBackupImport: (path: string, password: string) => invoke<OtpAdded>("otp_backup_import", { path, password }),
   /** 今天在哪台电脑上收尾过了 */
   wrapStatus: () => invoke<boolean>("wrap_status"),
   wrapDone: () => invoke<void>("wrap_done"),
@@ -805,6 +915,10 @@ export const api = {
   launcherOpen: (id: string, how: "open" | "admin" | "dir" = "open", query?: string) => invoke<void>("launcher_open", { id, how, query: query ?? null }),
   /** 重新找一遍（图标也重新取），找好了发 launcher-changed */
   launcherRescan: () => invoke<void>("launcher_rescan"),
+  /** 扫描的文件夹上一次找到了什么 */
+  launcherDirs: () => invoke<DirScan[]>("launcher_dirs"),
+  /** 扫描的文件夹「重新找」：找完才返回 */
+  launcherScanDirs: () => invoke<DirScan[]>("launcher_scan_dirs"),
   /** 只存启动器那部分设置，存好了发 settings-changed */
   launcherSave: (config: LaunchConfig) => invoke<void>("launcher_save", { config }),
   folderPeek: (path: string) => invoke<FolderPeek>("folder_peek", { path }),
