@@ -359,12 +359,49 @@ button.tag { border: 0; cursor: pointer; }
 .fl > .field, .fl > input.field { display: flex; width: 100%; }
 .fl textarea.field { min-height: 56px; }
 .field.big { height: 38px; font-size: calc(15px * var(--fs)); font-weight: 500; }
-.field.when { padding-right: 3px; }
-.field.when input { min-width: 80px; }
-.field .pv { flex: none; max-width: 60%; margin-left: auto; color: var(--accent-ink); font-size: calc(12px * var(--fs)); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.field .pv.bad { color: var(--danger); }
-.field .pick { display: grid; place-items: center; width: 26px; height: 26px; flex: none; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); }
-.field .pick:hover { background: var(--hover); color: var(--ink); }
+/* U24：周期规则和钟点各配一个控件，下一次实际响铃时间只读。 */
+.drawer:has(#ed-schedule) { width: calc(448px * var(--fs)); }
+.drawer:has(#ed-schedule) .dh { padding: 14px 14px 12px 20px; border-bottom: 1px solid var(--line); }
+.drawer:has(#ed-schedule) .dh b { font-size: calc(17px * var(--fs)); }
+#ed-quick { color: var(--accent-ink); }
+#ed-body, .db.rt-quick { min-width: 0; min-inline-size: 0; margin: 0; border: 0; padding: 16px 20px; gap: 16px; }
+#ed-body > *, .db.rt-quick > * { flex: none; }
+#ed-body .fl, .db.rt-quick .fl { min-width: 0; gap: 6px; }
+#ed-body .fl > span, .db.rt-quick .fl > span { font-size: calc(13px * var(--fs)); }
+#ed-schedule { display: grid; gap: 14px; min-width: 0; container-type: inline-size; }
+.rt-modes, .rt-week { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)) calc(78px * var(--fs)); gap: 5px; }
+.rt-modes button, .rt-more, .rt-week button { display: flex; align-items: center; justify-content: center; padding: 0; height: 35px; background: var(--surf); color: var(--ink-2); border: 1px solid var(--line-2); border-radius: var(--r-md); font-size: calc(12.5px * var(--fs)); white-space: nowrap; }
+.rt-modes button:hover, .rt-more:hover, .rt-week button:hover, .rt-start:hover { background: var(--hover); }
+.rt-modes button[aria-pressed=true], .rt-more.active, .rt-week button[aria-pressed=true] { border-color: var(--accent); color: var(--accent-ink); font-weight: 600; background: var(--accent-soft); }
+.rt-week { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.rt-week button { height: 30px; }
+.rt-more, .rt-start { position: relative; cursor: pointer; }
+.rt-more svg, .rt-start svg:last-of-type { width: 13px; }
+.rt-more select, .rt-start input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; opacity: 0; cursor: pointer; }
+.rt-start input::-webkit-calendar-picker-indicator { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; cursor: pointer; }
+.rt-more:focus-within, .rt-start:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rt-pair { display: flex; align-items: flex-end; gap: 12px; }
+.rt-pair .fl { flex: 1 1 0; }
+.rt-pair .field { height: 40px; font-variant-numeric: tabular-nums; font-size: calc(14px * var(--fs)); }
+.rt-clock input { font-size: calc(16px * var(--fs)); }
+.rt-clock input::-webkit-calendar-picker-indicator, .rt-pair input[type=date]::-webkit-calendar-picker-indicator { cursor: pointer; }
+.rt-start { display: flex; align-items: center; gap: 5px; height: 40px; border-radius: var(--r-md); padding: 0 5px; color: var(--ink-2); font-size: calc(13px * var(--fs)); }
+.rt-preview, #ed-result:not(:empty) { padding: 11px 13px; color: var(--accent-ink); background: var(--accent-soft); border-radius: var(--r-md); font-size: calc(13px * var(--fs)); }
+.rt-preview.plain { background: var(--surf-2); color: var(--ink-2); }
+.rt-preview.bad, #ed-result.bad:not(:empty) { background: var(--danger-soft); color: var(--danger); }
+.rt-line, #ed-summary { display: flex; align-items: center; gap: 7px; }
+#ed-summary { flex: 1; flex-wrap: wrap; }
+#ed-summary strong { margin-left: auto; font-size: calc(14px * var(--fs)); }
+#ed-later-toggle { color: inherit; margin: -3px 0; }
+#ed-later-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+#ed-later > div { display: flex; justify-content: space-between; padding: 8px 3px 0 23px; margin-top: 8px; border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
+#ed-result { line-height: 1.8; overflow-wrap: anywhere; }
+#ed-result b { color: var(--ink); display: block; font-size: calc(15px * var(--fs)); }
+@container (max-width: 345px) {
+  .rt-modes { grid-template-columns: repeat(3, 1fr); }
+  .rt-pair { flex-wrap: wrap; gap: 6px; }
+  .rt-pair .fl { flex-basis: 140px; }
+}
 .fhelp:empty { display: none; }
 .fhelp.warn { color: var(--warn); }
 .rowf { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -561,3 +598,7 @@ button.tag { border: 0; cursor: pointer; }
 /* 只看笔记时左边那几个：置顶、转成待办、单独窗口（需求-1.x 第 47.2 节） */
 .ed-bar .vtools { display: flex; gap: 2px; }
 .ed-bar .vtools .btn.on { color: var(--accent); }
+
+#note-recovery { position: fixed; z-index: 900; bottom: 18px; left: 50%; transform: translateX(-50%); width: min(660px, 94vw); box-shadow: 0 4px 22px #0002; background-color: var(--panel, Canvas); color: var(--ink, CanvasText); }
+#note-recovery div { min-width: 0; overflow-wrap: anywhere; max-height: 7em; overflow: auto; }
+#note-recovery button { flex: none; }

@@ -257,6 +257,7 @@ fn repeat_label(r: &Repeat, due: &str) -> String {
 /// 提醒后面跟的：分类、紧急、只在哪几台电脑上提醒
 fn reminder_extras(r: &Reminder, tags: &[TagDef], devices: &[Device]) -> String {
     let mut parts = Vec::new();
+    if r.paused() { parts.push("已暂停".to_string()); }
     if let Some(t) = tags.iter().find(|t| r.tag.as_deref() == Some(t.id.as_str())) {
         parts.push(t.name.clone());
     }

@@ -83,8 +83,8 @@ fn write(c: &Connection, s: &Saved) -> rusqlite::Result<()> {
 }
 
 fn view(s: &Saved) -> Checklist {
-    let items: Vec<Item> = ITEMS.iter().map(|&id| Item { id, done: s.done.iter().any(|d| d == id) }).collect();
-    Checklist { done: items.iter().filter(|i| i.done).count(), total: ITEMS.len(), items, hidden: s.hidden }
+    let items: Vec<Item> = ITEMS.iter().filter(|&&id| id != "sync" || !crate::portable::active()).map(|&id| Item { id, done: s.done.iter().any(|d| d == id) }).collect();
+    Checklist { done: items.iter().filter(|i| i.done).count(), total: items.len(), items, hidden: s.hidden }
 }
 
 pub fn checklist(c: &Connection) -> Checklist {
@@ -101,7 +101,7 @@ pub fn mark(c: &Connection, id: &str) -> Option<Checklist> {
         return None;
     }
     s.done.push(id.to_string());
-    if s.done.len() >= ITEMS.len() {
+    if view(&s).items.iter().all(|i| i.done) {
         s.hidden = true;
     }
     write(c, &s).ok()?;

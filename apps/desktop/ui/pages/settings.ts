@@ -17,7 +17,10 @@ import { busy, dialog, h5, head, hkMsg, lockDialog, note, row, rows, saveSetting
 import { backupTime, renderSync, settingsSyncChanged, syncBad, syncClick, syncInput, syncPageHtml } from "./settings-sync";
 import { PAGES, ROWS, T, TD, TF, type PageId } from "../text/settings";
 
-const SEARCH_ROWS = rowsOf(ROWS);
+import { portable } from "../lib/api";
+import { portableRestore, selectedReminders } from "../lib/portable";
+
+const SEARCH_ROWS = rowsOf(ROWS).filter(r => !portable || (r.page !== "sync" && !["sync_ai_key", "autostart"].includes(r.id)));
 const pageName = (p: string) => PAGES.find(([k]) => k === p)?.[2] ?? "";
 const pageIcon = (p: string) => (PAGES.find(([k]) => k === p)?.[1] ?? "settings") as IconName;
 const isPage = (p: string): p is PageId => PAGES.some(([k]) => k === p);
@@ -29,7 +32,7 @@ $('section[data-view="settings"]').innerHTML = `
     <nav class="snav" aria-label="${T.title}">
       <h3>${T.title}</h3>
       <label class="field ssearch" title="${T.searchTip}">${icon("search")}<input id="set-q" placeholder="${T.search}" autocomplete="off" spellcheck="false" aria-label="${T.search}"><kbd>Ctrl F</kbd></label>
-      ${PAGES.map(([k, ic, n]) => `<button class="sn" data-sec="${k}">${icon(ic as IconName, "s16")}<span>${n}</span>${k === "sync" ? `<i class="dot" title="${T.syncBad}" hidden></i>` : ""}</button>`).join("")}
+      ${PAGES.filter(([k]) => !portable || k !== "sync").map(([k, ic, n]) => `<button class="sn" data-sec="${k}">${icon(ic as IconName, "s16")}<span>${n}</span>${k === "sync" ? `<i class="dot" title="${T.syncBad}" hidden></i>` : ""}</button>`).join("")}
     </nav>
     <div class="sbody" id="set"></div>
   </div>`;
@@ -181,7 +184,7 @@ async function renderSettings() {
   const keep = body.querySelector(`.spage[data-page="${page}"]`) ? body.scrollTop : 0;
   body.innerHTML = `<section class="spage" data-page="${page}">${html}</section>`;
   body.scrollTop = keep;
-  if (page === "sync") renderSync();
+  if (page === "sync" && !portable) renderSync();
   if (page === "remind" || page === "notes") renderCats();
   const r = S.setRow;
   S.setRow = "";
@@ -195,7 +198,7 @@ const PAGE: Record<PageId, (s: Settings) => string | Promise<string>> = {
   quick: quickHtml,
   widget: widgetHtml,
   ai: aiHtml,
-  sync: () => syncPageHtml(),
+  sync: () => portable ? head("便携试用版", "仅本地使用，暂不支持同步和云备份。") : syncPageHtml(),
   data: dataHtml,
   about: aboutHtml,
 };
@@ -263,7 +266,7 @@ async function generalHtml(s: Settings) {
   const notice = await api.hotkeyNotice().catch(() => null);
   return `${head(pageName("general"), T.hint.general as string)}
     ${rows(
-      row("autostart", G.autostart, tog("autostart", G.autostart.name), { local: true }),
+      portable ? "" : row("autostart", G.autostart, tog("autostart", G.autostart.name), { local: true }),
       row("flash_selection", G.flash_selection, tog("flash_selection", G.flash_selection.name), { local: true }),
     )}
     ${h5(T.hkSec)}<div class="srows" id="hk-rows">${hkRows()}</div><p class="fhelp${notice ? " err" : ""}" id="hk-msg">${notice ? esc(notice) : ""}</p>
@@ -759,7 +762,7 @@ async function dirClick(el: HTMLElement, c: LaunchConfig): Promise<boolean> {
 function fileRow(ev: EverythingStatus): string {
   const Q = ROWS.quick;
   const now = TF.engine[ev.engine || "none"];
-  const ctl = ev.theirs ? "" : ev.ours ? `<button class="btn sm ghost danger" id="s-evoff">${TF.off}</button>` : `<button class="btn sm" id="s-evon">${TF.on}</button>`;
+  const ctl = portable || ev.theirs ? "" : ev.ours ? `<button class="btn sm ghost danger" id="s-evoff">${TF.off}</button>` : `<button class="btn sm" id="s-evon">${TF.on}</button>`;
   return row("file_search", Q.file_search, ctl, { local: true, sub: esc(`${TF.how}${now}`) });
 }
 
@@ -1055,7 +1058,7 @@ function aiHtml(s: Settings) {
       row("ai_base", A.ai_base, `<input class="field mono" id="s-base" data-set="ai_base" value="${esc(s.ai_base)}" spellcheck="false" aria-label="${A.ai_base.name}">`),
       row("ai_model", A.ai_model, `<input class="field mono short" id="s-model" data-set="ai_model" value="${esc(s.ai_model)}" spellcheck="false" aria-label="${A.ai_model.name}">`),
       row("ai_test", A.ai_test, `<button class="btn sm" id="s-test">${T.testBtn}</button>`),
-      row("sync_ai_key", A.sync_ai_key, tog("sync_ai_key", A.sync_ai_key.name)),
+      portable ? "" : row("sync_ai_key", A.sync_ai_key, tog("sync_ai_key", A.sync_ai_key.name)),
     )}
     <div id="ai-msg">${aiResult}</div>`;
 }
@@ -1080,7 +1083,8 @@ async function dataHtml() {
   const D = ROWS.data;
   const [info, local] = await Promise.all([api.dataDirInfo().catch(() => null), api.localBackups().catch(() => null)]);
   const trashN = S.trash.reminders.length + S.trash.notes.length + S.trash.otps.length;
-  return `${head(pageName("data"), T.hint.data as string)}
+  return `${head(portable ? "数据 · 便携试用版" : pageName("data"), portable ? "仅本地使用，数据保存在程序旁边。退出后请等待进程结束，再安全弹出 U 盘。" : T.hint.data as string)}
+    ${portable ? note("warn", "triangle-alert", "请另存一份备份", "文件夹未整库加密，含笔记、验证码和可能保存的 AI 密钥。拔盘前请先保存修改并退出。") : ""}
     ${info?.notice ? note(/没搬成/.test(info.notice) ? "err" : "ok", /没搬成/.test(info.notice) ? "circle-alert" : "circle-check", "", esc(info.notice)) : ""}
     ${rows(
       row("trash", D.trash, `<button class="btn sm" id="s-trash">${T.open}</button>`, { sub: esc(T.trashSub(trashN)) }),
@@ -1095,8 +1099,8 @@ async function dataHtml() {
         ? row(
             "data_dir",
             D.data_dir,
-            `<button class="btn sm ghost" id="s-path" data-path="${esc(`${info.dir}\\dingmi.db`)}">${TD.ddOpen}</button>${info.custom ? `<button class="btn sm ghost" id="s-ddback">${TD.ddBack}</button>` : ""}<button class="btn sm" id="s-ddpick">${TD.ddChange}</button>`,
-            { local: true, sub: `<span class="path">${esc(info.dir)}${info.custom ? "" : esc(TD.ddDefault)}</span>` },
+            `<button class="btn sm ghost" id="s-path" data-path="${esc(`${info.dir}\\dingmi.db`)}">${TD.ddOpen}</button>${info.custom ? `<button class="btn sm ghost" id="s-ddback">${TD.ddBack}</button>` : ""}${portable ? `<button class="btn sm" id="s-portable-exit">退出叮咪</button>` : `<button class="btn sm" id="s-ddpick">${TD.ddChange}</button>`}`,
+            { local: true, sub: `<span class="path">${esc(info.dir)}${info.custom || portable ? "" : esc(TD.ddDefault)}</span>` },
           )
         : "",
     )}`;
@@ -1257,6 +1261,7 @@ async function pickRestore() {
   dialog(
     `<h4>${TD.rsTitle}</h4><p><b>${esc(TD.rsAt(p.exported_at.slice(0, 10), p.reminders, p.notes, p.attachments))}</b></p><p class="path">${esc(path)}</p>
     <div class="fl"><span>${TD.rsHow}</span><div class="srows" id="rs-mode">${opt("merge", true)}${opt("replace", false)}</div></div>
+    ${portableRestore(p)}
     ${p.sync_on ? note("warn", "triangle-alert", "", esc(TD.rsSyncOn)) : ""}
     <p class="fhelp">${TD.rsMdNote}</p><p class="fhelp err" id="rs-err"></p>
     <div class="acts"><button type="button" class="btn" id="rs-cancel">${T.cancel}</button><button type="button" class="btn pri" id="rs-go">${TD.rsMerge[1]}</button></div>`,
@@ -1283,7 +1288,7 @@ async function pickRestore() {
     go.textContent = TD.rsBusy;
     $("#rs-err").textContent = "";
     try {
-      showRestored(await api.restoreApply(path, replace));
+      showRestored(await api.restoreApply(path, replace, selectedReminders()));
     } catch (e) {
       lockDialog(false);
       $("#rs-err").textContent = errText(e);
@@ -1317,12 +1322,13 @@ function updateRows() {
     : u.state === "downloading" ? T.downloading(v, pct(u))
     : u.state === "ready" ? T.ready(v)
     : u.error ? u.error
+    : portable && u.state === "available" ? `有新版本 ${v}。退出并备份整个文件夹，下载便携 ZIP 后只替换 dingmi-portable.exe。`
     : u.state === "available" ? T.available(v, u.size ? mb(u.size) : "")
     : u.checked_at ? T.latest(u.checked_at.slice(5, 16))
     : T.neverChecked;
   const btn =
     u.state === "ready" ? `<button class="btn sm pri" data-upd="install">${T.restartBtn}</button>`
-    : u.state === "available" ? `<button class="btn sm pri" data-upd="download">${T.updateBtn}</button>`
+    : u.state === "available" ? `<button class="btn sm pri" data-upd="download">${portable ? "下载便携包" : T.updateBtn}</button>`
     : `<button class="btn sm" data-upd="check" ${u.checking || u.state === "downloading" ? "disabled" : ""}>${T.checkBtn}</button>`;
   return (
     row("update", A.update, (u.version && u.notes ? `<button class="btn sm ghost" data-upd="notes">${T.whatsNew}</button>` : "") + btn, {
@@ -1398,7 +1404,7 @@ export function showUpdateNotes() {
   dialog(
     `<h4>${esc(T.notesTitle(u.version))}${u.date ? ` <small class="fhelp">${esc(u.date)}</small>` : ""}</h4>
     <p class="notes">${esc(u.notes || T.noNotes)}</p>
-    <div class="acts">${u.size ? `<span class="fhelp sp">${T.pkgSize(mb(u.size))}</span>` : ""}<button type="button" class="btn" data-close>${T.later}</button>${can ? `<button type="button" class="btn pri" id="un-go">${u.state === "ready" ? T.restartBtn : T.updateBtn}</button>` : ""}</div>`,
+    <div class="acts">${u.size ? `<span class="fhelp sp">${T.pkgSize(mb(u.size))}</span>` : ""}<button type="button" class="btn" data-close>${T.later}</button>${can ? `<button type="button" class="btn pri" id="un-go">${u.state === "ready" ? T.restartBtn : portable ? "下载便携包" : T.updateBtn}</button>` : ""}</div>`,
     { wide: true },
   );
   const go = document.querySelector<HTMLElement>("#un-go");
@@ -1448,6 +1454,7 @@ body.addEventListener("click", async (e) => {
   const el = e.target as HTMLElement;
   const s = S.settings;
   if (!s) return;
+  if (portable && el.closest("#s-portable-exit")) return void api.portableExit();
   const hit = el.closest<HTMLElement>("[data-hit]");
   if (hit) return goHit(Number(hit.dataset.hit));
   // 通用 → 窗口：主窗口恢复默认大小、快捷框放回原位

@@ -102,6 +102,7 @@ const COMMANDS: &[&str] = &[
     "link_note_reminder",
     "sound_pick",
     "data_dir_info",
+    "portable_exit",
     "data_dir_pick",
     "data_dir_home_check",
     "data_dir_move",

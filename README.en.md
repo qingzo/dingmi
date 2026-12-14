@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Free, open-source reminders, synced Markdown notes and an app launcher for Windows</b><br>
-  Press one hotkey and type a sentence: anything with a time pops up when it's due, to-dos go to your to-do list, everything else goes into your notebook. Type an app's name to open it.
+  Press Alt + Space to add a task or set a reminder. Start a note with 笔记, or type an app’s name to launch it.
 </p>
 
 <p align="center">
@@ -38,15 +38,16 @@
 
 ## Features
 
-- **Quick box** (`Alt + Space`): one sentence becomes a reminder, a to-do or a note. Understands times, weekdays, the lunar calendar, "remind me N days early", several events in one sentence. Select text first and it's brought in automatically; paste a screenshot and it's saved along with the sentence.
-- **Reminder cards** slide in from the bottom-right corner with a chime: done, 10 minutes later, tomorrow, snooze until… They stay until you deal with them, and show thumbnails of any attached images. Pick from several built-in sounds (per category, or a separate one for urgent reminders) or use your own sound file.
+- **Quick box** (`Alt + Space`) saves a short sentence as a task. Write `明天下午3点开会` for a 3 pm reminder tomorrow or `周五交报告` for a Friday task without a notification. Start with `笔记` to save a note. You can also bring in selected text or paste a screenshot.
+- **Recurring reminders** let you preview the next three dates before saving. Pause a reminder for a holiday and resume it later. Missed occurrences are skipped.
+- **Reminder cards** appear in the bottom-right corner with a chime. Mark a task complete, start a timer or snooze the reminder until a time you choose. Cards show attached images. You can set different sounds for each category or for urgent reminders.
 - **Focus mode** turns on automatically when something is full-screen and holds non-urgent reminders until you're done.
-- **To-dos**: things without a time get their own list, together with the unchecked `- [ ]` items from your notes. Add a time later and it becomes a reminder. Break a task into subtasks and tick them off one by one.
-- **Notebook**: Markdown, images, files, tables; to-dos in notes can get reminders too. `Ctrl + Alt + N` opens a small window for quick notes.
+- **To-dos** can include subtasks and images. Undated tasks appear at the bottom of the open list. You can convert a task into a note or a note into a task.
+- **Notebook** supports Markdown, images, files, tables and checklists. Press `Ctrl + Alt + N` to open a quick note.
 - **Launcher**: pinyin and initials (`wx` finds 微信 WeChat), recent apps and pinned apps, search your notes with `?`, find files on your PC with `f` + space (Windows Search index by default, or turn on whole-disk search with [Everything](https://www.voidtools.com/) in one click), a calculator, web keywords.
-- **Desktop widget**, **morning briefing** and **evening wrap-up**.
+- **Desktop widget** shows the next reminder, today's list and up to three undated tasks. Check off tasks on the desktop or open the full list. Morning and evening summaries are optional.
 - **Choose where your data lives**: move it off the C: drive from Settings → Data; Dingmi moves it for you on restart.
-- **Phone**: with sync, view reminders and notes and send things to your PC from the phone's browser. No app to install.
+- **Phone** users can edit tasks and notes, copy 2FA codes and send files to a PC through the mobile web app. Editing a paused reminder keeps it paused. Notifications appear on the PC.
 - **Optional AI**: add your own DeepSeek API key for better time parsing and one-click note tidying. Everything works without it.
 
 | Today | Reminders | Notebook |
@@ -55,7 +56,9 @@
 
 ## Download
 
-Get the installer from [Releases](https://github.com/qingzo/dingmi/releases/latest) (or [dingmi.app](https://dingmi.app)). Windows 10 / 11, 64-bit; installs for the current user, no admin rights needed. The self-hosted sync server for Linux (x86_64 and ARM64) is in Releases too.
+Get the installer from [Releases](https://github.com/qingzo/dingmi/releases/latest) (or [dingmi.app](https://dingmi.app)). Windows 10 / 11, x64. Installs for the current user, no admin rights needed. The self-hosted sync server for Linux (x86_64 and ARM64) is in Releases too.
+
+**If you sync across PCs, upgrade every PC to 1.0.16 or later.** Older clients can clear a reminder's paused state when editing it. They pause sync once they receive the update notice. Local data stays available and sync resumes after the upgrade. Update your self-hosted server too for the new mobile web app.
 
 The installer isn't code-signed yet, so Windows may show "Windows protected your PC": click "More info" → "Run anyway". Updates are signed separately and verified by the app.
 

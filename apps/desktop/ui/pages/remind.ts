@@ -10,6 +10,8 @@ import { cat, type CatMood } from "@shared/mascot";
 import { attachmentSrc, setAttachmentDir, splitSubs, subsLabel } from "@shared/md";
 import { $, addDays, durText, esc, fireAt, fmtDT, isRecurring, isRunning, parseDT, repeatLabel, runMs, setTags, tagDef, tagHtml } from "@shared/util";
 import { ring } from "../lib/sound";
+import { QueueSound } from "../lib/queue-sound";
+import { isPaused } from "@shared/util";
 import { remindText as T, whenFull, whenPast, whenShort } from "../text/cards";
 
 // 提醒卡片（U5）：右下角一张，几条一起到点也只有一张，依次处理。出现时不抢键盘，点一下才接收按键：
@@ -29,7 +31,7 @@ let sound = true;
 /** 提示音的设置（需求-1.x 第 42.5 节） */
 let snd = { kind: "dingmi", urgent: "", volume: 70, loop: false, file: "" };
 /** 正在响的停下来（一直响到点了卡片为止的那种） */
-let stopRing = () => {};
+const ringing = new QueueSound();
 let shown = false;
 /** card 一条 / pick 推迟到… / held 专注时攒的几条 / gone 别的电脑处理了 */
 let mode: "card" | "pick" | "held" | "gone" = "card";
@@ -255,6 +257,7 @@ async function goneText(r: Reminder): Promise<string | null> {
   const where = await api.reminderChangedOn(r.id).catch(() => null);
   if (where === null) return null;
   const now = (await api.listReminders().catch(() => [])).find((x) => x.id === r.id);
+  if (now && isPaused(now)) return null;
   const what = !now || now.deleted_at ? "deleted" : now.done || now.last_done_at !== r.last_done_at ? "done" : "moved";
   return T.elsewhere(where, what);
 }
@@ -294,11 +297,13 @@ const reload = () => (chain = chain.then(doReload, doReload));
 
 async function doReload() {
   const [q, b, n] = await Promise.all([api.getQueue(), api.focusBatch().catch(() => []), api.listNotes().catch(() => notes)]);
+  const switchSound = ringing.reconcile(q);
   const lost = mode === "card" || mode === "pick" ? showing.filter((r) => !mine.has(r.id) && !q.some((x) => x.id === r.id)) : [];
   const was = cur?.id;
   queue = q;
   batch = b;
   notes = n;
+  if (switchSound && snd.loop) playRing();
   if (mode === "gone") return;
   if (shown && lost.length) {
     const text = await goneText(lost[0]);
@@ -323,15 +328,16 @@ async function doReload() {
 /** 响一下：有紧急的用「紧急的」那种（没设就同一种、响一点）；不然用这条的分类自己的，没设用默认的 */
 function playRing() {
   if (!sound) return;
-  stopRing();
-  const urgent = queue.some((r) => r.urgent);
-  const first = showing[0] ?? queue[0];
+  const urgentItem = queue.find(r => r.urgent);
+  const first = urgentItem ?? queue.find(r => r.id === showing[0]?.id) ?? queue[0];
+  if (!first) return ringing.stop();
+  const urgent = !!urgentItem;
   const kind = urgent ? snd.urgent || snd.kind : tagDef(first?.tag)?.sound || snd.kind;
-  stopRing = ring(kind, { volume: snd.volume, loud: urgent && !snd.urgent, file: snd.file }, snd.loop);
+  ringing.play(first.id, () => ring(kind, { volume: snd.volume, loud: urgent && !snd.urgent, file: snd.file }, snd.loop));
 }
 // 点一下卡片、按一个键，一直响的就停
-card.addEventListener("pointerdown", () => stopRing());
-window.addEventListener("keydown", () => stopRing());
+card.addEventListener("pointerdown", () => ringing.stop());
+window.addEventListener("keydown", () => ringing.stop());
 
 /** 待办自己带的图片（需求-1.x 第 47.1 节）：卡片上放前三张小图，点了到主窗口打开这条待办的详情 */
 function picsHtml(r: Reminder): string {
@@ -398,7 +404,9 @@ document.addEventListener("keydown", (e) => {
 
 listen("queue-changed", () => reload());
 // 又到点了一条，或者没处理隔几分钟再响：团子猫再摇一次铃铛
-listen("ring", () => {
+listen("ring", async () => {
+  await reload();
+  if (!queue.length) return;
   playRing();
   const m = card.querySelector(".mascot");
   m?.classList.remove("play");

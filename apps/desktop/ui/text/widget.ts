@@ -33,6 +33,8 @@ export const T = {
   allDay: "全天",
 
   today: "今天",
+  undated: (n: number) => `没定时间 · ${n}`,
+  moreUndated: (n: number) => `还有 ${n} 件待办`,
   pins: "常用",
   fold: "收起",
   unfold: "展开",

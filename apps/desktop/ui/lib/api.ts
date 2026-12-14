@@ -466,6 +466,7 @@ export interface ExportProgress {
 
 /** 选好的导出包里有什么 */
 export interface RestorePeek {
+  restricted: [string, string][];
   version: string;
   exported_at: string;
   reminders: number;
@@ -491,7 +492,7 @@ export interface FocusInfo {
 }
 
 /** start 开始做 / still 还在做 / drop 放下（需求-1.x 第 45.2 节） */
-export type ReminderAction = "done" | "snooze" | "tomorrow" | "snooze_to" | "undo" | "start" | "still" | "drop";
+export type ReminderAction = "pause" | "resume" | "done" | "snooze" | "tomorrow" | "snooze_to" | "undo" | "start" | "still" | "drop";
 
 export const emptyRepeat = (): Repeat => ({ kind: "none", days: [], monthday: 0, every: 0, month: 0, nth: 0 });
 
@@ -643,7 +644,11 @@ export interface Nav {
   find?: string | null;
 }
 
+// 只由便携版窗口初始化时设置。实际的写入、同步限制在 Rust 端执行。
+export const portable = typeof window !== "undefined" && !!(window as Window & { __DINGMI_PORTABLE__?: boolean }).__DINGMI_PORTABLE__;
+
 export const api = {
+  portableExit: () => invoke<void>("portable_exit"),
   listReminders: () => invoke<Reminder[]>("list_reminders"),
   saveReminder: (reminder: Reminder) => invoke<Reminder>("save_reminder", { reminder }),
   deleteReminder: (id: number) => invoke<void>("delete_reminder", { id }),
@@ -676,17 +681,18 @@ export const api = {
   linkNoteReminder: (id: number, reminderId: number) => invoke<void>("link_note_reminder", { id, reminderId }),
   // 待办自己带的图片（需求-1.x 第 47.1 节）。一条待办有哪些图片看 Reminder.pics（附件的文件名，用 attachmentSrc 显示）
   /** 给待办加一张图片（粘贴的、选的文件）；这条待办已经有一样的就不重复存，回已经有的文件名 */
-  addReminderPic: (bytes: Uint8Array, mime: string, reminderUid: string, name = "") =>
-    invoke<string>("reminder_add_pic", bytes, { headers: { "x-mime": mime, "x-reminder": reminderUid, "x-name": encodeURIComponent(name) } }),
+  addReminderPic: (bytes: Uint8Array, mime: string, reminderUid: string, name = "", stage = false) =>
+    invoke<string>("reminder_add_pic", bytes, { headers: { "x-mime": mime, "x-reminder": reminderUid, "x-stage": stage ? "1" : "0", "x-name": encodeURIComponent(name) } }),
   /** 先存好的图片（saveAttachment 存的、noteUid 给空）挂到待办上 */
   attachReminderPics: (files: string[], reminderUid: string) => invoke<void>("reminder_attach_pics", { files, reminderUid }),
   /** 待办上去掉一张图片（直接彻底删除，不进回收站） */
   dropReminderPic: (file: string) => invoke<void>("reminder_drop_pic", { file }),
   /** 提醒转成笔记：标题、正文、笔记分类由界面给，图片接在正文后面跟着进笔记，待办进回收站。撤销：undoConvert(true, 待办 id, 笔记 id) */
-  reminderToNote: (id: number, title: string, body: string, tag: string | null) => invoke<Note>("reminder_to_note", { id, title, body, tag }),
+  reminderToNote: (expected: Reminder, title: string, body: string, tag: string | null, dropPics: string[], additions: { token: string; mime: string; name: string }[]) =>
+    invoke<Note>("reminder_to_note", { expected, title, body, tag, dropPics, additions }),
   /** 笔记转成待办（需求-1.x 第 47.1 节第 4 条）：标题、正文去掉图片做补充说明、没定时间，附件跟着走，笔记进回收站。
    *  tag 是待办分类（同名的对上，界面算）。撤销：undoConvert(false, 待办 id, 笔记 id) */
-  noteToReminder: (id: number, tag: string | null) => invoke<Reminder>("note_to_reminder", { id, tag }),
+  noteToReminder: (expected: Note, tag: string | null, detached: boolean) => invoke<Reminder>("note_to_reminder", { expected, tag, detached }),
   /** 撤销上面两种转换（toNote 为 true 撤销「转成笔记」）：附件搬回去、新建的那条彻底删掉、原来的从回收站回来 */
   undoConvert: (toNote: boolean, reminderId: number, noteId: number) => invoke<void>("undo_convert", { toNote, reminderId, noteId }),
   /** 升级时「提醒附图」里搬回待办的有几篇（待办页顶上说一声；0 不用说） */
@@ -697,7 +703,7 @@ export const api = {
   openNoteWindow: (id: number) => invoke<void>("open_note_window", { id }),
   /** 哪些笔记开着单独的编辑窗口 */
   noteWindows: () => invoke<number[]>("note_windows"),
-  saveNote: (note: Note) => invoke<Note>("save_note", { note }),
+  saveNote: (note: Note, expected?: Note) => invoke<Note>("save_note", { note, expected }),
   deleteNote: (id: number) => invoke<void>("delete_note", { id }),
   /** 分类删掉后，把用到它的提醒和笔记改成没有分类 */
   /** 删掉分类后清掉用着它的：notes 为 true 时是笔记分类 */
@@ -814,7 +820,7 @@ export const api = {
   /** 把 PNG（base64）存到用户选的位置，取消时为 null */
   savePng: (name: string, data: string) => invoke<string | null>("save_png", { name, data }),
   restorePeek: (path: string) => invoke<RestorePeek>("restore_peek", { path }),
-  restoreApply: (path: string, replace: boolean) => invoke<Restored>("restore_apply", { path, replace }),
+  restoreApply: (path: string, replace: boolean, remap: string[] = []) => invoke<Restored>("restore_apply", { path, replace, remap }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   /** 写东西时顺手加一个分类（同名的已经有了就回那个） */
@@ -850,7 +856,7 @@ export const api = {
   /** 打开闪念输入的搜索（输入框里先放一个 ?） */
   openFlashSearch: () => invoke<void>("open_flash_search"),
   /** 闪念输入打开时，取走按快捷键时从别的程序带过来的选中文字 */
-  takeFlashText: () => invoke<string | null>("take_flash_text"),
+  takeFlashText: (id: number) => invoke<string | null>("take_flash_text", { id }),
   /** 2FA（需求-1.x 第 46 节） */
   listOtps: () => invoke<OtpList>("list_otps"),
   otpRecognize: (text: string) => invoke<OtpFound | null>("otp_recognize", { text }),

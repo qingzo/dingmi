@@ -105,7 +105,6 @@ export const T = {
   // 设提醒的小框
   rpWhen: "什么时候？比如：下周一上午",
   rpChips: ["今晚 8 点", "明早 9 点", "下周一 9 点"],
-  rpNone: "没看懂时间，换个说法试试",
   rpCancel: "取消",
   rpDone: "设好了",
   rpDelete: "不提醒了",

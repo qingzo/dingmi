@@ -11,17 +11,36 @@ const TICK: Duration = Duration::from_secs(10);
 const TRASH_DAYS: i64 = 30;
 /// 自动备份保留几份（每天一份）
 const BACKUP_KEEP: usize = 7;
+const BACKUP_RETRY: Duration = Duration::from_secs(5 * 60);
 
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let mut retry_at = None;
         loop {
-            tick(&app);
+            tick(&app, &mut retry_at);
             tokio::time::sleep(TICK).await;
         }
     });
 }
 
-fn tick(app: &AppHandle) {
+/// 备份成功后才能清回收站。失败只在内存里记下重试时间，重开程序也能马上再试。
+fn daily_backup(c: &rusqlite::Connection, dir: &std::path::Path, today: &str, retry_at: &mut Option<Instant>) -> bool {
+    if retry_at.is_some_and(|t| Instant::now() < t) || db::kv_get(c, "last_daily").as_deref() == Some(today) {
+        return false;
+    }
+    let result = db::backup(c, dir, today, BACKUP_KEEP)
+        .and_then(|_| db::kv_set(c, "last_daily", today).map_err(|e| e.to_string()));
+    if let Err(e) = result {
+        *retry_at = Some(Instant::now() + BACKUP_RETRY);
+        crate::diag::log("备份", format!("本机每日备份没完成，5 分钟后重试：{e}"));
+        return false;
+    }
+    *retry_at = None;
+    true
+}
+
+fn tick(app: &AppHandle, retry_at: &mut Option<Instant>) {
+    if crate::portable::check().is_err() { return; }
     let st = app.state::<AppState>();
     let s = st.settings.lock().unwrap().clone();
 
@@ -86,9 +105,7 @@ fn tick(app: &AppHandle) {
     // 每天一次：备份数据库，彻底删除回收站里放了 30 天以上的
     let purged = {
         let c = st.db.lock().unwrap();
-        if db::kv_get(&c, "last_daily").as_deref() != Some(today.as_str()) {
-            let _ = db::kv_set(&c, "last_daily", &today);
-            let _ = db::backup(&c, &st.data_dir, &today, BACKUP_KEEP);
+        if daily_backup(&c, &st.data_dir, &today, retry_at) {
             let before = (local - TimeDelta::days(TRASH_DAYS)).format("%Y-%m-%d %H:%M:%S").to_string();
             let n = db::purge_trash(&c, Some(before.as_str())).unwrap_or(0);
             let _ = db::clean_attachments(&c, &st.data_dir);
@@ -137,4 +154,26 @@ fn tick(app: &AppHandle) {
     }
 
     update_tray(app);
+}
+
+#[test]
+fn retries_failed_backup_before_cleanup() {
+    let dir = std::env::temp_dir().join(format!("dingmi-backup-{}", uuid::Uuid::new_v4()));
+    let c = db::open(&dir).unwrap();
+    let today = "2026-12-13";
+    let mut retry = None;
+    // 同名文件挡住了备份目录。
+    std::fs::write(dir.join("backups"), b"busy").unwrap();
+    assert!(!daily_backup(&c, &dir, today, &mut retry));
+    assert!(db::kv_get(&c, "last_daily").is_none());
+    std::fs::remove_file(dir.join("backups")).unwrap();
+    assert!(!daily_backup(&c, &dir, today, &mut retry));
+    retry = Some(Instant::now());
+    assert!(daily_backup(&c, &dir, today, &mut retry));
+    assert!(retry.is_none());
+    assert_eq!(db::kv_get(&c, "last_daily").as_deref(), Some(today));
+    assert!(dir.join("backups/dingmi-2026-12-13.db").is_file());
+    assert!(!daily_backup(&c, &dir, today, &mut retry));
+    drop(c);
+    std::fs::remove_dir_all(dir).unwrap();
 }

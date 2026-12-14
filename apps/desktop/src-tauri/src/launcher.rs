@@ -124,6 +124,7 @@ pub fn scan_wait(app: &AppHandle) {
 /// 启动时找一遍，之后每半小时再找一遍
 pub fn start(app: AppHandle) {
     std::thread::spawn(move || loop {
+        if crate::portable::failed() { break; }
         scan_now(&app);
         std::thread::sleep(Duration::from_secs(30 * 60));
     });
@@ -143,6 +144,7 @@ pub fn scan(app: &AppHandle) {
 }
 
 fn scan_now(app: &AppHandle) {
+    if crate::portable::check().is_err() { return; }
     if SCANNING.swap(true, Ordering::SeqCst) {
         AGAIN.store(true, Ordering::SeqCst);
         return;
@@ -180,11 +182,13 @@ fn scan_now(app: &AppHandle) {
 /// 「重新找一遍」：图标也重新取
 pub fn rescan(app: &AppHandle) {
     let dir = app.state::<AppState>().data_dir.join("icons");
+    if crate::portable::check().is_err() { return; }
     let _ = std::fs::remove_dir_all(dir);
     scan(app);
 }
 
 fn collect(custom: &[Custom], dirs: &[String], icons: &Path) -> (Vec<Item>, Vec<DirScan>) {
+    if crate::portable::check().is_err() { return (vec![], vec![]); }
     let _ = std::fs::create_dir_all(icons);
     let (mut list, scans) = shell::scan(icons, dirs);
     for c in custom {
@@ -816,7 +820,7 @@ mod shell {
         let file = dir.join(format!("{}.png", hash[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()));
         let png = std::fs::read(&file).ok().or_else(|| {
             let png = render(item)?;
-            let _ = std::fs::write(&file, &png);
+            if crate::portable::check().is_ok() { let _ = std::fs::write(&file, &png); }
             Some(png)
         });
         png.map(|p| format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(p))).unwrap_or_default()

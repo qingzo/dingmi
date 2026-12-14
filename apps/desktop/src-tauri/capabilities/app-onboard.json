@@ -6,6 +6,7 @@
     "onboard"
   ],
   "permissions": [
+    "allow-data-dir-info",
     "allow-fit-window",
     "allow-get-settings",
     "allow-official-join",

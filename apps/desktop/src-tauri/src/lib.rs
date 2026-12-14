@@ -1,9 +1,11 @@
 mod ai;
 mod allow;
 mod clock;
+mod conversion;
 mod db;
 mod desk;
 mod diag;
+mod editors;
 mod everything;
 mod export;
 mod filesearch;
@@ -13,6 +15,7 @@ mod location;
 mod lunar;
 mod onboard;
 mod otp;
+mod portable;
 mod recur;
 mod restore;
 mod scheduler;
@@ -81,7 +84,10 @@ impl AppState {
 
 type Res<T> = Result<T, String>;
 
-fn err<E: std::fmt::Display>(e: E) -> String {
+fn err<E: std::fmt::Display + 'static>(e: E) -> String {
+    if let Some(sql) = (&e as &dyn std::any::Any).downcast_ref::<rusqlite::Error>() {
+        portable::sql_error(sql);
+    }
     e.to_string()
 }
 
@@ -150,6 +156,9 @@ pub fn update_tray(app: &AppHandle) {
     if dev_data_dir().is_some() {
         tip.insert_str(0, "【测试】");
     }
+    if portable::active() {
+        tip.insert_str(0, "【便携版 · 仅本地】");
+    }
     if let Some(l) = &sync_line {
         tip.push('\n');
         tip.push_str(l);
@@ -165,7 +174,7 @@ pub fn update_tray(app: &AppHandle) {
     }
     let items = st.tray_sync.lock().unwrap();
     if let Some((status, now)) = items.as_ref() {
-        let _ = status.set_text(sync_line.as_deref().unwrap_or("同步：没有开启"));
+        let _ = status.set_text(if portable::active() { "便携试用版 · 仅本地" } else { sync_line.as_deref().unwrap_or("同步：没有开启") });
         let _ = now.set_enabled(sync_line.is_some());
     }
     let upd = st.tray_update.lock().unwrap();
@@ -383,6 +392,7 @@ fn first_run_hotkeys(app: &AppHandle, s: &mut Settings) {
 }
 
 fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
+    let started = Instant::now();
     let name = app
         .state::<AppState>()
         .shortcuts
@@ -397,8 +407,8 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
         diag::log("快捷键", "收到一个没登记的快捷键");
     }
     match name {
-        Some("flash") => open_flash(app),
-        Some("otp") => open_flash_otp(app),
+        Some("flash") => open_flash(app, started),
+        Some("otp") => open_flash_otp(app, started),
         Some("qnote") => win::toggle_qnote(app),
         Some("main") => match app.get_webview_window("main") {
             Some(w) if w.is_focused().unwrap_or(false) => {
@@ -414,22 +424,64 @@ fn on_hotkey(app: &AppHandle, sc: &Shortcut) {
     }
 }
 
-/// 快捷框的快捷键：先把别的程序里选中的文字复制过来（不会改动剪贴板原来的内容），再打开快捷框。
-/// 那个程序收到"复制"就打开，复制慢的话选中的文字随后再补进输入框（flash-text）
-fn open_flash(app: &AppHandle) {
+/// 剪贴板由其他程序提供，等它唤醒可能要十几秒。只给取词留一小段时间，不拖住窗口。
+const SELECTION_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+static GRABBING: AtomicBool = AtomicBool::new(false);
+
+async fn wait_for_copy(deadline: Instant, ready: tokio::sync::oneshot::Receiver<()>) -> bool {
+    tokio::time::timeout_at(deadline.into(), ready).await.is_ok()
+}
+
+#[tokio::test]
+async fn selection_timeout_does_not_wait_for_late_clipboard() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    assert!(!wait_for_copy(Instant::now(), rx).await);
+    assert!(tx.send(()).is_err());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(()).unwrap();
+    assert!(wait_for_copy(Instant::now() + SELECTION_WAIT, rx).await);
+}
+
+fn open_flash(app: &AppHandle, started: Instant) {
     let visible = app.get_webview_window("flash").and_then(|w| w.is_visible().ok()).unwrap_or(false);
     let grab = app.state::<AppState>().settings.lock().unwrap().flash_selection;
-    if visible || !grab {
-        win::toggle_flash(app);
+    let req = win::FlashRequest::at(started);
+    if visible || !grab || GRABBING.swap(true, Ordering::SeqCst) {
+        win::toggle_request(app, req);
         return;
     }
-    let app = app.clone();
+    let deadline = req.started + SELECTION_WAIT;
+    let (pressed, ready) = tokio::sync::oneshot::channel();
+    let (send, text) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        if let Some(text) = sys::grab_selection(|| win::toggle_flash(&app)) {
-            if !text.trim().is_empty() {
-                onboard::tick(&app, "selection");
-            }
-            let _ = app.emit_to("flash", "flash-text", text);
+        let selected = sys::grab_selection(
+            || req.current() && Instant::now() < deadline,
+            || { let _ = pressed.send(()); },
+        );
+        GRABBING.store(false, Ordering::SeqCst);
+        let _ = send.send(selected);
+    });
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let ready = wait_for_copy(deadline, ready).await;
+        if !req.current() {
+            return;
+        }
+        win::show_flash(&app, req);
+        if !ready {
+            diag::log("快捷键", "取词等了 200ms，已先打开快捷框");
+        }
+        // 按下复制后，有些程序稍晚才写入剪贴板。只交给这次打开的快捷框。
+        let Ok(Ok(Some(text))) = tokio::time::timeout(std::time::Duration::from_millis(600), text).await else { return };
+        // 冷启动、刚解锁时网页可能还没装好监听器。只延后交付取词，不延后显示。
+        for _ in 0..60 {
+            if !req.current() { return; }
+            if req.seen() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        if req.current() && req.seen() {
+            let _ = app.emit_to("flash", "flash-text", json!({ "id": req.id, "text": text }));
+            onboard::tick(&app, "selection");
         }
     });
 }
@@ -460,17 +512,13 @@ fn settle_otp_hotkey(app: &AppHandle, s: &mut Settings) {
 }
 
 /// 2FA 的快捷键：快捷框直接列出 2FA（快捷框里 take_flash_otp 取走这个记号）
-fn open_flash_otp(app: &AppHandle) {
+fn open_flash_otp(app: &AppHandle, started: Instant) {
     app.state::<AppState>().flash_otp.store(true, Ordering::Relaxed);
-    if app.get_webview_window("flash").and_then(|w| w.is_visible().ok()).unwrap_or(false) {
-        let _ = app.emit_to("flash", "flash-open", ());
-    } else {
-        win::toggle_flash(app);
-    }
+    win::show_flash(app, win::FlashRequest::at(started));
 }
 
 fn apply_autostart(on: bool) {
-    if cfg!(debug_assertions) {
+    if portable::active() || cfg!(debug_assertions) {
         return;
     }
     sys::set_autostart(on);
@@ -479,7 +527,7 @@ fn apply_autostart(on: bool) {
 // ---------- 命令：提醒 ----------
 
 #[tauri::command]
-fn list_reminders(st: tauri::State<AppState>) -> Res<Vec<Reminder>> {
+async fn list_reminders(st: tauri::State<'_, AppState>) -> Res<Vec<Reminder>> {
     db::list_reminders(&st.db.lock().unwrap()).map_err(err)
 }
 
@@ -500,9 +548,7 @@ fn save_reminder(app: AppHandle, window: WebviewWindow, st: tauri::State<AppStat
     }
     let due = db::parse_dt(&r.due_at).ok_or("时间格式不对")?;
     let now = Local::now().naive_local();
-    r.due_at = recur::normalize(&r.repeat, due, now)
-        .format(db::FMT)
-        .to_string();
+    r.due_at = recur::normalize(&r.repeat, due, now).format(db::FMT).to_string();
     r.snoozed_until = None;
     let c = st.db.lock().unwrap();
     let old = if r.id > 0 { db::get_reminder(&c, r.id).map_err(err)? } else { None };
@@ -518,6 +564,11 @@ fn save_reminder(app: AppHandle, window: WebviewWindow, st: tauri::State<AppStat
         r.used_sec = o.used_sec;
         if o.started_at.is_some() && !o.done {
             r.snoozed_until = o.snoozed_until.clone();
+        }
+        if o.paused() && r.repeat.is_recurring() {
+            // 暂停时只按填写的日期找匹配日，恢复时再跳过错过的几次。
+            r.due_at = recur::normalize(&r.repeat, due, due - Duration::minutes(1)).format(db::FMT).to_string();
+            r.snoozed_until = Some(db::NO_DATE.into());
         }
         r.last_done_at = o.last_done_at.clone();
         r.created_at = o.created_at.clone();
@@ -608,7 +659,12 @@ fn reminder_action(
     if (action.starts_with("snooze") || action == "tomorrow") && db::is_undated(&r.due_at) {
         return Err("待办还没定时间，改一下定个时间就行".into());
     }
+    // 旧卡片的按钮可能在别处刚暂停后才送达，不能让它重新激活这一条。
+    if r.paused() && !matches!(action, "pause" | "resume") {
+        return Err("这条提醒已暂停，请先恢复提醒".into());
+    }
     match action {
+        "pause" | "resume" => r.set_paused(action == "pause", now)?,
         "done" => complete(&mut r),
         "snooze" => {
             r.snoozed_until = Some((now + Duration::minutes(snooze_min)).format(db::FMT).to_string());
@@ -626,7 +682,7 @@ fn reminder_action(
         }
         "snooze_to" => {
             let at = until.as_deref().and_then(db::parse_dt).ok_or("时间格式不对")?;
-            if at <= now {
+            if at <= now || at.format(db::FMT).to_string() == db::NO_DATE {
                 return Err("选一个以后的时间".into());
             }
             r.snoozed_until = Some(at.format(db::FMT).to_string());
@@ -713,7 +769,7 @@ fn list_notes(st: tauri::State<AppState>) -> Res<Vec<Note>> {
 }
 
 #[tauri::command]
-fn save_note(app: AppHandle, window: WebviewWindow, st: tauri::State<AppState>, note: Note) -> Res<Note> {
+fn save_note(app: AppHandle, window: WebviewWindow, st: tauri::State<AppState>, note: Note, expected: Option<Note>) -> Res<Note> {
     let mut n = note;
     let new = n.id <= 0;
     n.title = n.title.trim().to_string();
@@ -731,6 +787,13 @@ fn save_note(app: AppHandle, window: WebviewWindow, st: tauri::State<AppState>, 
         n.title = if t.is_empty() { "无标题".into() } else { t };
     }
     let c = st.db.lock().unwrap();
+    // 保护前端查完冲突到真正写库之间的间隔。明确选择「保留我的」时才跳过核对。
+    if let Some(old) = expected {
+        let current = db::get_note(&c, n.id).map_err(err)?.ok_or("这篇笔记已经被删除了")?;
+        if old.uid != current.uid || old.body != current.body || old.title != current.title || old.tag != current.tag || old.reminder_id != current.reminder_id {
+            return Err("这篇笔记在别处改过了，请核对后再保存".into());
+        }
+    }
     let id = db::upsert_note(&c, &n).map_err(err)?;
     let saved = db::get_note(&c, id).map_err(err)?.ok_or("保存失败")?;
     drop(c);
@@ -806,7 +869,7 @@ struct OtpList {
 
 /// 全部 2FA 和现在的验证码（不带密钥）
 #[tauri::command]
-fn list_otps(st: tauri::State<AppState>) -> Res<OtpList> {
+async fn list_otps(st: tauri::State<'_, AppState>) -> Res<OtpList> {
     Ok(OtpList { items: otp::views(&st.db.lock().unwrap()).map_err(err)?, clock_off: otp::clock_off() })
 }
 
@@ -1177,6 +1240,9 @@ fn reminder_add_pic(app: AppHandle, st: tauri::State<AppState>, request: tauri::
     let mime = header("x-mime").filter(|m| m.starts_with("image/")).ok_or("只能加图片")?;
     let name = header("x-name").map(|n| links::percent_decode(&n)).unwrap_or_default();
     let uid = header("x-reminder").unwrap_or_default();
+    if header("x-stage").as_deref() == Some("1") {
+        return conversion::stage(&st.data_dir, bytes);
+    }
     let f = db::save_reminder_pic(&st.db.lock().unwrap(), &st.data_dir, &mime, &name, bytes, &uid)?;
     notify_data(&app);
     notify_queue(&app);
@@ -1203,8 +1269,8 @@ fn reminder_drop_pic(app: AppHandle, st: tauri::State<AppState>, file: String) -
 
 /// 提醒转成笔记：图片跟着进笔记、待办进回收站，回新笔记（撤销用 undo_convert）
 #[tauri::command]
-fn reminder_to_note(app: AppHandle, st: tauri::State<AppState>, id: i64, title: String, body: String, tag: Option<String>) -> Res<db::Note> {
-    let n = db::reminder_to_note(&st.db.lock().unwrap(), id, &title, &body, tag.as_deref()).map_err(err)?.ok_or("找不到这条待办")?;
+fn reminder_to_note(app: AppHandle, st: tauri::State<AppState>, expected: Reminder, title: String, body: String, tag: Option<String>, drop_pics: Vec<String>, additions: Vec<conversion::Image>) -> Res<db::Note> {
+    let n = conversion::convert(&st.db.lock().unwrap(), &st.data_dir, &expected, &title, &body, tag.as_deref(), drop_pics, &additions)?;
     notify_data(&app);
     notify_queue(&app);
     Ok(n)
@@ -1212,8 +1278,11 @@ fn reminder_to_note(app: AppHandle, st: tauri::State<AppState>, id: i64, title: 
 
 /// 笔记转成待办：附件跟着到待办上、笔记进回收站，回新待办（撤销用 undo_convert）
 #[tauri::command]
-fn note_to_reminder(app: AppHandle, st: tauri::State<AppState>, id: i64, tag: Option<String>) -> Res<db::Reminder> {
-    let r = db::note_to_reminder(&st.db.lock().unwrap(), id, tag.as_deref()).map_err(err)?.ok_or("找不到这篇笔记")?;
+fn note_to_reminder(app: AppHandle, st: tauri::State<AppState>, expected: Note, tag: Option<String>, detached: bool) -> Res<db::Reminder> {
+    if app.get_webview_window(&format!("note-{}", expected.id)).is_some() != detached {
+        return Err("笔记窗口发生变化，请核对后重试".into());
+    }
+    let r = db::note_to_reminder(&st.db.lock().unwrap(), &expected, tag.as_deref()).map_err(err)?.ok_or("笔记已被修改或删除，请核对后再转成待办")?;
     notify_data(&app);
     Ok(r)
 }
@@ -1279,14 +1348,16 @@ async fn open_attachment(app: AppHandle, file: String) -> Res<bool> {
         .filter(|i| !i.mime.starts_with("image/") && db::valid_att_uid(&i.uid))
         .and_then(|i| {
             let name = links::copy_name(&i.name)?;
-            let dir = std::env::temp_dir().join("dingmi").join(i.uid.chars().take(13).collect::<String>());
+            let dir = portable::temp("attachments").unwrap_or_else(|| std::env::temp_dir().join("dingmi"))
+                .join(if portable::active() { i.uid.clone() } else { i.uid.chars().take(13).collect() });
             Some((dir.clone(), dir.join(name)))
         });
     let web = db::from_web(&path);
     let target = match named {
         Some((dir, copy)) => {
-            std::fs::create_dir_all(&dir).map_err(err)?;
-            std::fs::copy(&path, &copy).map_err(err)?;
+            portable::check()?;
+            std::fs::create_dir_all(&dir).map_err(portable::io_error)?;
+            std::fs::copy(&path, &copy).map_err(portable::io_error)?;
             if web {
                 db::mark_from_web(&copy);
             }
@@ -1347,8 +1418,10 @@ async fn save_attachment_as(app: AppHandle, window: tauri::WebviewWindow, file: 
 
 /// 同步过的电脑（指定设备提醒时选）
 #[tauri::command]
-fn list_devices(st: tauri::State<AppState>) -> Res<Vec<db::Device>> {
-    db::list_devices(&st.db.lock().unwrap(), &st.device).map_err(err)
+async fn list_devices(st: tauri::State<'_, AppState>) -> Res<Vec<db::Device>> {
+    let mut devices = db::list_devices(&st.db.lock().unwrap(), &st.device).map_err(err)?;
+    if portable::active() { portable::include_device(&mut devices, &st.device); }
+    Ok(devices)
 }
 
 // ---------- 命令：导出全部、从导出包恢复（需求-0.1 第 4 节） ----------
@@ -1435,16 +1508,23 @@ async fn export_all(app: AppHandle, path: String, with_otp: Option<bool>) -> Res
             notify_data(&app);
         }
     }
-    let copy = std::env::temp_dir().join(format!("dingmi-export-{}.db", uuid::Uuid::new_v4().simple()));
-    export::copy_db(&st.db.lock().unwrap(), &copy)?;
+    portable::check()?;
+    let scratch = portable::temp("export").unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&scratch).map_err(portable::io_error)?;
+    let copy = scratch.join(format!("dingmi-export-{}.db", uuid::Uuid::new_v4().simple()));
+    if let Err(msg) = export::copy_db(&st.db.lock().unwrap(), &copy) {
+        if portable::check().is_ok() { let _ = std::fs::remove_file(&copy); }
+        return Err(msg);
+    }
     let version = app.package_info().version.to_string();
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut progress = |p: export::Progress| {
             let _ = app2.emit("export-progress", p);
         };
+        portable::check()?;
         let r = export::pack(&copy, &data_dir, &out, &version, Local::now().naive_local(), with_otp.unwrap_or(false), &mut progress);
-        let _ = std::fs::remove_file(&copy);
+        if portable::check().is_ok() { let _ = std::fs::remove_file(&copy); }
         r
     })
     .await
@@ -1544,14 +1624,17 @@ fn picked_package(path: &str) -> Res<&Path> {
 
 /// 核对选好的导出包，告诉界面里面有多少条、能不能替换
 #[tauri::command]
-fn restore_peek(app: AppHandle, path: String) -> Res<restore::Peek> {
+async fn restore_peek(app: AppHandle, path: String) -> Res<restore::Peek> {
     let manifest = restore::read_manifest(picked_package(&path)?)?;
-    Ok(restore::Peek { manifest, sync_on: sync::sync_status(app.clone()).state != "off" })
+    let restricted = if portable::active() {
+        tauri::async_runtime::spawn_blocking(move || restore::restricted(Path::new(&path))).await.map_err(err)??
+    } else { Vec::new() };
+    Ok(restore::Peek { manifest, restricted, sync_on: sync::sync_status(app.clone()).state != "off" })
 }
 
 /// 从导出包恢复：合并，或者（没开同步时）替换
 #[tauri::command]
-async fn restore_apply(app: AppHandle, path: String, replace: bool) -> Res<restore::Restored> {
+async fn restore_apply(app: AppHandle, path: String, replace: bool, remap: Option<Vec<String>>) -> Res<restore::Restored> {
     picked_package(&path)?;
     if replace && sync::sync_status(app.clone()).state != "off" {
         return Err("开着同步时只能合并：替换会把别的电脑上的数据也一起删掉。要替换，先在「设置 → 同步」里停止同步".into());
@@ -1562,7 +1645,7 @@ async fn restore_apply(app: AppHandle, path: String, replace: bool) -> Res<resto
         // 解包（附件可能很多）时不拿数据库的锁，合并时才拿
         let u = restore::unpack(std::path::Path::new(&path), &st.data_dir)?;
         let c = st.db.lock().unwrap();
-        restore::merge_in(&c, &st.data_dir, &u, replace)
+        restore::merge_in(&c, &st.data_dir, &u, replace, if portable::active() { remap.as_deref().unwrap_or_default() } else { &[] })
     })
     .await
     .map_err(err)??;
@@ -1583,6 +1666,7 @@ fn get_settings(st: tauri::State<AppState>) -> Settings {
 // 下面几个命令可能会创建窗口，必须是 async：Windows 上在同步命令里建窗口会卡死
 #[tauri::command]
 async fn save_settings(app: AppHandle, st: tauri::State<'_, AppState>, mut settings: Settings) -> Res<()> {
+    if portable::active() { settings.autostart = false; }
     // 扫描的文件夹只能在 launcher_save 里改（要核对是用户选的），这里沿用现在的
     settings.launcher.dirs = st.settings.lock().unwrap().launcher.dirs.clone();
     settings::save(&st.db.lock().unwrap(), &settings).map_err(err)?;
@@ -1655,19 +1739,14 @@ fn add_category(app: AppHandle, st: tauri::State<AppState>, field: String, name:
 #[tauri::command]
 async fn open_flash_search(app: AppHandle, st: tauri::State<'_, AppState>) -> Res<()> {
     *st.flash_text.lock().unwrap() = Some("?".into());
-    if app.get_webview_window("flash").and_then(|w| w.is_visible().ok()).unwrap_or(false) {
-        let _ = app.emit_to("flash", "flash-open", ());
-    } else {
-        win::toggle_flash(&app);
-    }
+    win::show_flash(&app, win::FlashRequest::new());
     Ok(())
 }
 
 /// 快捷框打开后，取走按快捷键时带过来的选中文字
 #[tauri::command]
-fn take_flash_text(st: tauri::State<AppState>) -> Option<String> {
-    // 网页回话了：说明快捷框真的打开了（win::toggle_flash 拿它核对，需求-1.x 第 47 节）
-    win::flash_seen();
+fn take_flash_text(st: tauri::State<AppState>, id: u64) -> Option<String> {
+    win::flash_seen(id);
     st.flash_text.lock().unwrap().take()
 }
 
@@ -1856,13 +1935,13 @@ fn fit_window(app: AppHandle, window: WebviewWindow, height: f64, dpr: f64) {
 
 /// 快捷框被拖到别处了：记下位置，下次在这块屏幕上就出现在那里
 #[tauri::command]
-fn flash_moved(app: AppHandle, window: WebviewWindow) {
+async fn flash_moved(app: AppHandle, window: WebviewWindow) {
     win::flash_moved(&app, &window);
 }
 
 /// 设置里「放回原位」
 #[tauri::command]
-fn flash_pos_reset(app: AppHandle) {
+async fn flash_pos_reset(app: AppHandle) {
     win::flash_pos_reset(&app);
 }
 
@@ -1899,7 +1978,7 @@ fn launcher_list() -> Vec<launcher::Item> {
 }
 
 #[tauri::command]
-fn launcher_stats(app: AppHandle) -> launcher::Stats {
+async fn launcher_stats(app: AppHandle) -> launcher::Stats {
     launcher::stats(&app)
 }
 
@@ -2156,12 +2235,15 @@ async fn sound_pick(st: tauri::State<'_, AppState>) -> Res<Option<String>> {
         return Err("声音文件太大了（超过 5 MB），换一个短一点的".into());
     }
     let dir = db::sound_dir(&st.data_dir);
-    std::fs::create_dir_all(&dir).map_err(err)?;
+    portable::check()?;
+    std::fs::create_dir_all(&dir).map_err(portable::io_error)?;
     // 每次换个文件名，卡片不会用到缓存里的旧声音；复制好了才删原来的，复制失败原来的照样能用
     let dst = dir.join(format!("custom-{}.{ext}", Local::now().format("%Y%m%d%H%M%S%3f")));
-    std::fs::copy(&src, &dst).map_err(err)?;
+    portable::check()?;
+    std::fs::copy(&src, &dst).map_err(portable::io_error)?;
     for e in std::fs::read_dir(&dir).map_err(err)?.flatten() {
         if e.path() != dst {
+            portable::check()?;
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -2218,6 +2300,7 @@ async fn data_dir_move(app: AppHandle, st: tauri::State<'_, AppState>, pick: Str
     if c.dir != dir {
         return Err("这个文件夹的情况变了，重新选一次".into());
     }
+    let _saved = editors::prepare(&app).await?;
     location::plan(&st.home, &c).map_err(err)?;
     diag::log("数据", format!("数据要{}到 {}，重新打开叮咪", if c.kind == "dingmi" { "换" } else { "搬" }, c.dir));
     // 拿着数据库不放：写到一半的都写完、并进主文件，重启前不再有人改
@@ -2255,7 +2338,8 @@ fn update_dismiss(app: AppHandle) {
 }
 
 #[tauri::command]
-fn update_install(app: AppHandle) -> Res<()> {
+async fn update_install(app: AppHandle) -> Res<()> {
+    let _saved = editors::prepare(&app).await?;
     update::install(&app)
 }
 
@@ -2360,11 +2444,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "flash" => win::toggle_flash(app),
             "qnote" => win::toggle_qnote(app),
             "wrap" => win::open_wrap(app),
-            "sync_now" => sync::sync_now(app.clone()),
+            "sync_now" if !portable::active() => sync::sync_now(app.clone()),
             // 下载好了就装；有新版本就开始下载（进度在主窗口顶上）；没有就打开「设置 → 关于」检查一次
             "update" => match update::state().as_str() {
                 "ready" => {
-                    let _ = update::install(app);
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = update_install(app).await { portable::alert(&e); }
+                    });
                 }
                 "available" | "downloading" => {
                     update::download(app);
@@ -2388,7 +2475,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let on = !app.state::<AppState>().focus_manual.load(Ordering::Relaxed);
                 set_focus_manual(app, on);
             }
-            "quit" => app.exit(0),
+            "quit" => portable::exit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, e| {
@@ -2408,11 +2495,20 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[tauri::command]
+fn portable_exit(app: AppHandle) {
+    if portable::active() { portable::exit(&app); }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Err(e) = portable::init() {
+        portable::alert(&e);
+        return;
+    }
     // 卸载叮咪时安装包调过来：开过一键全盘搜索的，停掉 Everything、删掉服务和文件，做完就走（需求-1.x 第 42.7 节）
     if std::env::args().any(|a| a == "--remove-everything") {
-        everything::remove_for_uninstall();
+        if !portable::active() { everything::remove_for_uninstall(); }
         return;
     }
     if cfg!(windows) && !sys::webview2_ready() {
@@ -2421,8 +2517,15 @@ pub fn run() {
     }
     win::init();
     let mut builder = tauri::Builder::default();
-    if dev_data_dir().is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    if dev_data_dir().is_none() || portable::active() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let next = args.first().map(|s| Path::new(&cwd).join(s));
+            let same = next.as_ref().zip(std::env::current_exe().ok()).is_some_and(|(a, b)| location::same(a, &b));
+            if !same && (portable::active() || next.as_ref().is_some_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("dingmi-portable.exe")))) {
+                let running = if portable::active() { "另一份叮咪便携版" } else { "叮咪安装版" };
+                portable::alert(&format!("{running}正在运行，请先在托盘里退出，再打开这份叮咪。"));
+                return;
+            }
             open_home(app);
         }));
     }
@@ -2450,21 +2553,33 @@ pub fn run() {
         )
         .setup(|app| {
             let handle = app.handle().clone();
-            let home = dev_data_dir()
+            let home = portable::dir().cloned().or_else(dev_data_dir)
                 .or_else(|| app.path().app_data_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
             // 数据放在哪（需求-1.x 第 42.8 节）：设置里换了位置的，先搬好再打开数据库
-            let opened = location::open(&home);
+            let opened = if portable::active() {
+                location::Opened { dir: home.clone(), moved_from: None, notice: None, logs: vec![] }
+            } else {
+                location::open(&home)
+            };
             let data_dir = opened.dir.clone();
-            diag::init(&data_dir);
+            // 先检查便携目录。日志也不能提前创建 data，或回退到安装版。
+            let conn = if portable::active() {
+                portable::open(&data_dir).inspect_err(|e| portable::alert(e)).map_err(std::io::Error::other)?
+            } else {
+                diag::init(&data_dir);
+                db::open(&data_dir).inspect_err(|e| diag::log("出错", format!("打不开数据库：{e}")))?
+            };
+            if portable::active() { diag::init(&data_dir); }
             diag::log("启动", format!("叮咪 {} 启动了", app.package_info().version));
             for (kind, msg) in &opened.logs {
                 diag::log(kind, msg);
             }
-            let conn = db::open(&data_dir).inspect_err(|e| diag::log("出错", format!("打不开数据库：{e}")))?;
-            // 笔记里的图片：配置里只放行了 $APPDATA 下的，调试时数据目录可能在别处
+            // 只放行当前数据目录，不让便携版读安装版的附件。
             let _ = app.asset_protocol_scope().allow_directory(db::attachment_dir(&data_dir), true);
             let _ = app.asset_protocol_scope().allow_directory(db::sound_dir(&data_dir), false);
+            win::load_flash_pos(&conn);
+            conversion::recover(&conn, &data_dir);
             let device = db::device_id(&conn)?;
             let saved = settings::load(&conn);
             let first_run = saved.is_none();
@@ -2478,6 +2593,13 @@ pub fn run() {
             otp::resync_once(&conn)?;
             settings::ensure_shared(&conn, &settings, &device)?;
             settings::upgrade_note_cats(&conn, &mut settings)?;
+            if portable::active() {
+                settings.autostart = false;
+                if let Some(name) = Path::new(&settings.sound_file).file_name() {
+                    settings.sound_file = db::sound_dir(&data_dir).join(name).display().to_string();
+                }
+                settings::save_local(&conn, &settings)?;
+            }
             // 刚搬过家：自己选的提示音记的是原来的完整路径，跟着换
             if let Some(from) = &opened.moved_from {
                 if let Ok(rest) = Path::new(&settings.sound_file).strip_prefix(from) {
@@ -2522,7 +2644,7 @@ pub fn run() {
                 let _ = apply_hotkeys(&handle, &settings);
             }
             apply_autostart(settings.autostart);
-            let from_autostart = std::env::args().any(|a| a == "--autostart");
+            let from_autostart = !portable::active() && std::env::args().any(|a| a == "--autostart");
             if show_onboard && !from_autostart {
                 win::open_onboard(&handle);
             } else if !from_autostart {
@@ -2534,15 +2656,20 @@ pub fn run() {
             win::warm_flash(&handle);
             launcher::start(handle.clone());
             // 开过一键全盘搜索的：叮咪带的 Everything 跟着开起来
-            std::thread::spawn(everything::start);
-            sync::start(handle.clone());
-            sync::backup::start(handle.clone());
+            if portable::active() {
+                portable::watch(handle.clone());
+            } else {
+                std::thread::spawn(everything::start);
+                sync::start(handle.clone());
+                sync::backup::start(handle.clone());
+                sync::start_pusher(handle.clone());
+            }
             update::start(handle.clone());
-            sync::start_pusher(handle.clone());
             scheduler::start(handle);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(portable::guard(tauri::generate_handler![
+            portable_exit,
             list_reminders,
             save_reminder,
             delete_reminder,
@@ -2713,15 +2840,18 @@ pub fn run() {
             onboard::onboard_guide_note,
             onboard::checklist_get,
             onboard::checklist_hide,
-        ])
+        ]))
         .build(tauri::generate_context!())
-        .expect("叮咪启动失败")
+        .unwrap_or_else(|e| {
+            portable::alert(&format!("叮咪启动失败：{e}"));
+            std::process::exit(1)
+        })
         .run(|_app, event| {
             // 关掉所有窗口后继续在托盘里运行，只有菜单里的"退出"才真正退出
             match event {
                 RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
                 RunEvent::Exit => {
-                    everything::stop();
+                    if !portable::active() { everything::stop(); }
                     diag::log("启动", "退出了");
                 }
                 _ => {}

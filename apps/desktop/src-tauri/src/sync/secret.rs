@@ -21,6 +21,7 @@ pub const SPACE_KEY: &str = "sync-space-key";
 pub const BACKUP_KEY: &str = "sync-backup-key";
 
 pub fn set(name: &str, secret: &[u8]) -> Result<(), String> {
+    if crate::portable::active() { return Err("便携版不保存同步密钥".into()); }
     Entry::new(service(), name)
         .and_then(|e| e.set_secret(secret))
         .map_err(|e| format!("保存密钥到 Windows 凭据管理器失败：{e}"))
@@ -29,6 +30,7 @@ pub fn set(name: &str, secret: &[u8]) -> Result<(), String> {
 /// 读一把钥匙：`Ok(None)` 是真的没有（重装过系统、从别的电脑拷来的数据）；`Err` 是这次没读出来
 /// （凭据管理器出错），过一会儿再试，不能当成没有（需求-1.x 第 34 节开工前的检查）
 pub fn read(name: &str) -> Result<Option<Vec<u8>>, String> {
+    if crate::portable::active() { return Ok(None); }
     match Entry::new(service(), name).and_then(|e| e.get_secret()) {
         Ok(v) => Ok(Some(v)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -50,6 +52,7 @@ pub fn get(name: &str) -> Option<Vec<u8>> {
 }
 
 pub fn delete(name: &str) {
+    if crate::portable::active() { return; }
     if let Ok(e) = Entry::new(service(), name) {
         let _ = e.delete_credential();
     }

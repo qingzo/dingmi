@@ -8,13 +8,13 @@ import { cat, head, type CatMood } from "@shared/mascot";
 import { detailText, fileSize, highlight, renderMd, setFileInfo, setTodo, snippet, subsLabel, todos } from "@shared/md";
 import { captureDrafts, tableClick, tableInput, tableKey, tableStates, type TableCtx } from "@shared/tables";
 import { STYLES, TEXT, type StyleId } from "@shared/text";
-import { ago, copyText, durText, esc, isRunning, noteCatAll, noteCatChips, noteCatDef, noteCatList, noteCatPath, repeatLabel, runMs, setNoteCats, setTags, tagChips, tagColor, tagHtml, weekdayCn } from "@shared/util";
+import { ago, copyText, durText, esc, isPaused, isRunning, noteCatAll, noteCatChips, noteCatDef, noteCatList, noteCatPath, repeatLabel, runMs, setNoteCats, setTags, tagChips, tagColor, tagHtml, weekdayCn } from "@shared/util";
 import { bindMonthGrid, monthGridHtml, pickedMonthdays, readMonthly, readRepeatExtras, REPEAT_KINDS, repeatExtrasHtml, showRepeatExtras } from "@shared/repeat-edit";
-import { hasTime, parseLocal } from "../desktop/ui/lib/parse";
+import { hasTime, inputProblem, parseLocal } from "../desktop/ui/lib/parse";
 import { fileAad, fromB64, open, seal, sealInbox, unlockBox1 } from "./crypto";
 import { hitToReminder, hitWhen, reminderHits, type ParsedReminder } from "./hit";
 import {
-  blankReminder, cleanFileName, complete, dayStr, DEFAULT_NOTE_CATS, DEFAULT_TAGS, extFor, fireAt, fmtMin, isRecurring, isUndated, NO_DATE, MAX_ATTACHMENT, normalize, overLimit, noteTitle, nowSec, parseDT, toggleTodoLine,
+  blankReminder, cleanFileName, complete, dayStr, DEFAULT_NOTE_CATS, DEFAULT_TAGS, extFor, fireAt, fmtMin, isRecurring, isUndated, NO_DATE, MAX_ATTACHMENT, mergeReminderEdit, overLimit, noteTitle, nowSec, parseDT, toggleTodoLine,
   undoComplete, uuidv7, type Limits, type Payload, type Repeat, type SAttachment, type SNote, type SOtp, type SShared, type SReminder, type TagDef,
 } from "./model";
 import { getStyle, isDark, mascotOn, onLookChange, setStyle } from "./look";
@@ -568,7 +568,7 @@ function remRow(r: SReminder, o: { done?: boolean; short?: boolean } = {}) {
   };
   // 电脑上点了「开始做」的（需求-1.x 第 45.2 节）：写正在做几分钟；做完写用了多久
   const running = !o.done && isRunning(r);
-  const time = o.done
+  const time = !o.done && isPaused(r) ? "已暂停" : o.done
     ? isUndated(r) ? T.doneAt("").trim() : T.doneAt(whenText(r.completed_at ?? r.last_done_at ?? f))
     : running ? T.running(durText(runMs(r) / 1000)) : isUndated(r) ? "" : r.allday ? day() : o.short ? f.slice(11, 16) : whenText(f);
   const pics = remPics(r).length;
@@ -582,7 +582,7 @@ function remRow(r: SReminder, o: { done?: boolean; short?: boolean } = {}) {
     rec && r.tag === "cycle" ? "" : tagHtml(r.tag),
   ].join("");
   return `<div class="it${o.done ? " done" : ""}${S.flash.has(r.uid) ? " flash" : ""}" data-rem="${r.uid}">
-    <button class="task${o.done ? " on" : ""}" data-chk="${r.uid}" data-done="${o.done ? 1 : 0}" aria-label="${o.done ? T.uncomplete : T.complete}">${icon("check")}</button>
+    <button ${!o.done && isPaused(r) ? "disabled" : ""} class="task${o.done ? " on" : ""}" data-chk="${r.uid}" data-done="${o.done ? 1 : 0}" aria-label="${o.done ? T.uncomplete : T.complete}">${icon("check")}</button>
     <span class="t"><span class="tt">${esc(r.title)}</span>${tags ? `<span class="tags">${tags}</span>` : ""}${sub ? `<small>${esc(sub)}</small>` : ""}</span>
     <span class="tm${late ? " late" : ""}${running ? " run" : ""}">${esc(time)}</span>
   </div>`;
@@ -603,7 +603,7 @@ function viewToday() {
 }
 
 function viewReminders() {
-  const active = reminders().filter((r) => !r.done);
+  const active = reminders().filter((r) => !r.done && !isPaused(r));
   const doneList = reminders().filter((r) => r.done);
   const match = (r: SReminder, t: string) => r.tag === t || (t === "cycle" && isRecurring(r.repeat));
   // 「没定时间」不再单独一栏，放在「还没做的」最下面（需求-1.x 第 47.2 节）
@@ -619,7 +619,7 @@ function viewReminders() {
     const list = doneList.sort((a, b) => (b.completed_at ?? "").localeCompare(a.completed_at ?? "")).slice(0, 200);
     body = list.length ? `<div class="card">${list.map((r) => remRow(r, { done: true })).join("")}</div>` : empty("normal", T.doneEmpty);
   } else if (S.rFilter === "cycle") {
-    const list = active.filter((r) => isRecurring(r.repeat)).sort(byFire);
+    const list = reminders().filter((r) => !r.done && isRecurring(r.repeat)).sort(byFire);
     body = group(T.grpCycle, list.map((r) => remRow(r)).join(""));
   } else {
     const inTag = S.rFilter === "todo" ? active : active.filter((r) => match(r, S.rFilter));
@@ -913,6 +913,12 @@ function openReminder(r: SReminder, isNew = false) {
   const pv = $("#ed-pv", s);
   const dateIn = $<HTMLInputElement>("#ed-date", s);
   const timeIn = $<HTMLInputElement>("#ed-time", s);
+  const engine = E();
+  const openedVersion = engine.items.get(r.uid)?.ver;
+  const schedule = () => JSON.stringify([dateIn.value, timeIn.value, readRepeat(s)]);
+  const initialSchedule = schedule();
+  const chosenTag = () => $$("#ed-tags [data-tag]", s).find(c => c.getAttribute("aria-pressed") === "true")?.dataset.tag ?? null;
+  const initialTag = chosenTag();
   /** 下面的日期、时间、重复改了：右边的小字跟着变 */
   const syncPreview = () => {
     const rep = readRepeat(s);
@@ -978,11 +984,13 @@ function openReminder(r: SReminder, isNew = false) {
     if (sw) sw.setAttribute("aria-checked", String(sw.getAttribute("aria-checked") !== "true"));
     const del = el.closest<HTMLElement>("#ed-del");
     if (del && sure(del)) {
+      if (engine.items.get(r.uid)?.ver !== openedVersion) return toast("提醒已在别处修改，请重新打开后确认");
       await saveR({ ...r, deleted_at: nowSec() });
       popLayer();
       toast(T.deleted);
     }
     if (el.closest("#ed-undo")) {
+      if (engine.items.get(r.uid)?.ver !== openedVersion) return toast("提醒已在别处修改，请重新打开后确认");
       await setDone(r, false);
       popLayer();
     }
@@ -999,28 +1007,39 @@ function openReminder(r: SReminder, isNew = false) {
     const todo = !dateIn.value;
     if (todo && isRecurring(repeat)) return void (err.textContent = T.noTimeRepeat);
     const allday = !todo && !timeIn.value && !isRecurring(repeat);
-    const now = new Date();
-    const due = todo ? parseDT(NO_DATE)! : normalize(repeat, parseDT(`${dateIn.value} ${timeIn.value || "09:00"}`)!, now);
-    // 和电脑端一样：改了时间就重新等着提醒；一次性的已经完成、时间也没挪到以后的，保持完成
-    const keepDone = !isRecurring(repeat) && r.done && (todo || due <= now);
-    const tagEl = $$("#ed-tags [data-tag]", s).find((c) => c.getAttribute("aria-pressed") === "true");
-    await saveR({
-      ...r,
-      title,
-      detail: $<HTMLTextAreaElement>("#ed-detail", s).value.trim(),
-      due_at: fmtMin(due),
-      repeat,
-      snoozed_until: isRunning(r) ? (r.snoozed_until ?? null) : null,
-      done: keepDone,
-      completed_at: keepDone ? r.completed_at : null,
-      tag: tagEl?.dataset.tag ?? null,
+    if (s.inert) return;
+    const changes = {
+      title, detail: $<HTMLTextAreaElement>("#ed-detail", s).value.trim(),
+      due_at: todo ? NO_DATE : `${dateIn.value} ${timeIn.value || "09:00"}`,
+      repeat, allday, tag: chosenTag() === initialTag ? r.tag : chosenTag(),
       urgent: $("#ed-urgent", s).getAttribute("aria-checked") === "true",
-      // 改过时间就不算含糊了
-      vague: !!r.vague && fmtMin(due) === r.due_at,
-      allday,
-    });
-    popLayer();
-    toast(todo ? T.savedTodo : allday ? T.savedDay(whenText(fmtMin(due)).replace(/\s*\d{2}:\d{2}$/, "") || T.today) : T.saved(whenFull(fmtMin(due))));
+    };
+    const timeChanged = isNew || schedule() !== initialSchedule;
+    s.inert = true;
+    try {
+      if (!isNew && navigator.onLine) {
+        // 等正在进行的同步一并结束。超时后保留表单，不能以旧快照直接覆盖。
+        let timer: number | undefined;
+        try {
+          await Promise.race([engine.sync(), new Promise<never>((_, reject) => {
+            timer = window.setTimeout(() => reject(new Error("仍在同步，请稍后重试。")), 8000);
+          })]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (!s.isConnected || engine !== S.engine) return;
+      const latest = isNew ? r : findR(r.uid);
+      const next = mergeReminderEdit(r, latest, changes, timeChanged);
+      await saveR(next);
+      popLayer();
+      toast(isPaused(next) ? "已保存，提醒仍处于暂停状态" : isUndated(next) ? T.savedTodo :
+        next.allday ? T.savedDay(whenText(next.due_at).replace(/\s*\d{2}:\d{2}$/, "") || T.today) : T.saved(whenFull(next.due_at)));
+    } catch (ex) {
+      err.textContent = ex instanceof Error ? ex.message : String(ex);
+    } finally {
+      s.inert = false;
+    }
   };
   if (isNew) setTimeout(() => $<HTMLInputElement>("#ed-title", s).focus(), 300);
 }
@@ -1527,9 +1546,15 @@ function hitTime(p: ParsedReminder) {
   return n >= 0 && n < 7 ? whenFull(due) : `${d.getMonth() + 1}/${d.getDate()} ${weekdayCn(d)} ${hm}`;
 }
 
+function hitProblem() {
+  return inputProblem(S.hits) || S.hits.find(h => h.due === NO_DATE)?.detail;
+}
+
 /** 输入框下面那条浅橘的「记成提醒」；不该出时是空的 */
 function hitHtml() {
   if (!S.hits.length || S.noteMode || S.files.length) return "";
+  const problem = hitProblem();
+  if (problem) return `<div class="hit"><small>${esc(problem)}</small></div>`;
   const g = S.hits.find((h) => h.guess);
   const rows = S.hits.map((h) => `<div class="ln"><b>${esc(h.title)}</b><span>${esc(hitTime(h))}</span></div>`).join("");
   return `<div class="hit">${icon("alarm-clock")}<div class="ls">${rows}</div>${g ? `<small>${esc(T.hitGuess(S.hits.length > 1 ? g.title : "", g.guess))}</small>` : ""}<button type="button" class="btn sm" data-act="hit-save">${icon("bell-plus")}${T.hitSave(S.hits.length)}</button></div>`;
@@ -1546,6 +1571,7 @@ function refreshHit() {
 /** 点「记成提醒」：一条一条照新建提醒的存法存好（加密、排进待上传），换成「记好了」 */
 async function saveHits() {
   refreshHit();
+  if (hitProblem()) return;
   const list = S.hits.map((h) => hitToReminder(h));
   if (!list.length) return;
   const cap = $<HTMLTextAreaElement>("#cap");

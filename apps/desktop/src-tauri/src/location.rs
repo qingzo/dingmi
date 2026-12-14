@@ -221,7 +221,7 @@ fn size_of(p: &Path) -> u64 {
 }
 
 /// 网盘客户端同步的文件夹：数据库放在里面会被网盘边改边传，容易坏
-fn cloud(p: &Path) -> bool {
+pub(crate) fn cloud(p: &Path) -> bool {
     const NAMES: [&str; 18] = [
         "onedrive", "dropbox", "google drive", "googledrive", "icloud", "icloud drive", "iclouddrive", "baidunetdisk", "baidusyncdisk", "百度网盘",
         "百度云同步盘", "nutstore", "坚果云", "我的坚果云", "aliyundrive", "阿里云盘", "synologydrive", "seafile",
@@ -233,7 +233,7 @@ fn cloud(p: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn free_space(p: &Path) -> Option<u64> {
+pub(crate) fn free_space(p: &Path) -> Option<u64> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let w: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
     let mut free = 0u64;
@@ -243,7 +243,7 @@ fn free_space(p: &Path) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn free_space(_: &Path) -> Option<u64> {
+pub(crate) fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
@@ -291,6 +291,9 @@ pub fn check(home: &Path, pick: &Path) -> Check {
         }
         sub
     };
+    if dir.join(".dingmi-id").exists() || pick.join("portable.ini").exists() {
+        return bad("这是便携版的文件夹。请从便携版导出，再在这里从导出包恢复，避免两个版本共用数据库");
+    }
     let shown = dir.display().to_string();
     if has_db(&dir) && !back_home {
         return Check { pick: picked, dir: shown, kind: "dingmi".into(), msg: String::new(), size };

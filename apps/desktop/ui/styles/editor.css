@@ -166,7 +166,8 @@
 .rpop .rf:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
 .rpop .rf input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: inherit; color: inherit; padding: 0; }
 .rpop .rf input::placeholder { color: var(--ink-3); }
-.rpop .pv { font-size: calc(11.5px * var(--fs)); color: var(--accent-ink); font-weight: 500; white-space: nowrap; }
+.rpop .pv { font-size: calc(12px * var(--fs)); color: var(--accent-ink); font-weight: 500; overflow-wrap: anywhere; }
+.rpop .pv:empty { display: none; }
 .rpop .pv.bad { color: var(--ink-3); font-weight: 400; }
 .rpop .acts { display: flex; justify-content: flex-end; gap: 6px; }
 .rpop .acts .sp { flex: 1; }

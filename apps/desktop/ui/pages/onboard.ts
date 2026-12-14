@@ -1,6 +1,8 @@
 // 首次引导（需求-0.2 第 5 节、U10）：第 1 步你是第一次用吗（或者加入同步、从导出包恢复）→ 第 2 步试一下快捷框 → 第 3 步几个开关。
 // 只在这台电脑第一次打开叮咪时由 Rust 打开（onboard.rs）；「设置 → 关于 → 再看一遍引导」也能打开
 import "../styles/ui.css";
+import { portable } from "../lib/api";
+import { portableRestore, selectedReminders } from "../lib/portable";
 import "../styles/onboard.css";
 import { mascotOn } from "../lib/look";
 import { listen } from "@tauri-apps/api/event";
@@ -79,12 +81,14 @@ const btn = (label: string, attrs: string, cls = "") => `<button class="btn ${cl
 
 // ---------- 每一屏 ----------
 
+let portableDir = "";
 function hello(): [string, string] {
   const on = mascotOn();
   const opt = (c: Choice, ic: IconName, [b, small]: string[], off = false) =>
     `<button class="opt ${S.choice === c ? "on" : ""}" data-choice="${c}" aria-pressed="${S.choice === c}" ${off ? "disabled" : ""}><span class="ic">${icon(ic)}</span><div><b>${b}</b><small>${small}</small></div><span class="radio ${S.choice === c ? "on" : ""}"></span></button>`;
-  const body = `<div class="hero">${on ? `<span class="cat mascot ${S.waved ? "" : "play"}">${cat("wave")}</span>` : ""}<div><h3 id="ob-title">${on ? T.hello.title : T.hello.titlePlain}</h3><p class="s">${on ? T.hello.sub : T.hello.subPlain}</p></div></div>
-    <div class="opts">${opt("first", "sparkles", T.hello.first)}${opt("sync", "refresh-cw", S.syncOn ? [T.hello.sync[0], T.hello.syncOn] : T.hello.sync, S.syncOn)}${opt("restore", "archive-restore", T.hello.restore)}</div>
+  const body = `<div class="hero">${on ? `<span class="cat mascot ${S.waved ? "" : "play"}">${cat("wave")}</span>` : ""}<div><h3 id="ob-title">${portable ? "欢迎使用叮咪便携版" : on ? T.hello.title : T.hello.titlePlain}</h3><p class="s" style="overflow-wrap:anywhere">${portable ? "仅本地使用 · " + esc(portableDir) : on ? T.hello.sub : T.hello.subPlain}</p></div></div>
+    <div class="opts">${opt("first", "sparkles", T.hello.first)}${portable ? "" : opt("sync", "refresh-cw", S.syncOn ? [T.hello.sync[0], T.hello.syncOn] : T.hello.sync, S.syncOn)}${opt("restore", "archive-restore", T.hello.restore)}</div>
+    ${portable ? `<p class="hint">换电脑请先从托盘退出，再带走整个叮咪文件夹。数据未整库加密，拿到 U 盘的人可能读到笔记、验证码和 AI 密钥。建议使用加密盘，另存一份备份。</p>` : ""}
     ${S.msg ? banner(S.msg) : ""}`;
   S.waved = true;
   return [body, `<span class="sp"></span>${btn(T.next, "data-go=next", "pri lg")}`];
@@ -152,7 +156,7 @@ function restoreScreen(): [string, string] {
   const body = `<div><h3 id="ob-title">${t.title}</h3>${S.picking ? `<p class="s">${t.picking}</p>` : ""}</div>
     ${
       p
-        ? `<div class="pkg">${icon("archive")}<div><b>${esc(t.summary(p.peek.exported_at.slice(0, 10), p.peek.reminders, p.peek.notes, p.peek.attachments))}</b><small>${esc(p.path)}</small></div></div><p class="hint">${t.hint}</p>`
+        ? `<div class="pkg">${icon("archive")}<div><b>${esc(t.summary(p.peek.exported_at.slice(0, 10), p.peek.reminders, p.peek.notes, p.peek.attachments))}</b><small>${esc(p.path)}</small></div></div><p class="hint">${t.hint}</p>${portableRestore(p.peek)}`
         : !S.picking && !S.msg
           ? `<p class="s">${t.cancelled}</p>`
           : ""
@@ -209,7 +213,7 @@ function switchesScreen(): [string, string] {
   times.sort();
   const sel = `<select class="field" id="ob-wrap" aria-label="${t.wrapTime}" ${S.sw.wrap && !S.busy ? "" : "disabled"}>${times.map((x) => `<option ${x === S.sw.wrap_time ? "selected" : ""}>${x}</option>`).join("")}</select>`;
   const body = `<div><h3 id="ob-title">${t.title}</h3><p class="s">${t.sub}</p></div>
-    <div class="srows">${row("autostart", "power", t.autostart)}${row("widget", "layout-panel-top", t.widget)}${row("morning", "sunrise", t.morning)}${row("wrap", "sunset", t.wrap, sel)}</div>
+    <div class="srows">${portable ? "" : row("autostart", "power", t.autostart)}${row("widget", "layout-panel-top", t.widget)}${row("morning", "sunrise", t.morning)}${row("wrap", "sunset", t.wrap, sel)}</div>
     ${S.msg ? banner(S.msg) : ""}
     <p class="agree">${t.agree}${link(t.terms)}${t.and}${link(t.privacy)}</p>`;
   const go = S.busy ? `<button class="btn pri lg" disabled><span class="spin"></span>${T.start}</button>` : btn(T.start, "data-go=start", "pri lg");
@@ -443,11 +447,12 @@ async function pickPackage() {
 
 async function restore() {
   if (!S.pkg) return;
+  const remap = selectedReminders();
   S.busy = true;
   S.msg = null;
   render();
   try {
-    const r = await api.restoreApply(S.pkg.path, false);
+    const r = await api.restoreApply(S.pkg.path, false, remap);
     const n = r.reminders + r.notes + r.attachments;
     S.after = { kind: "ok", title: T.restore.done, text: n ? T.restore.doneSub(r.reminders, r.notes, r.attachments) : T.restore.nothingSub };
     S.busy = false;
@@ -652,6 +657,7 @@ listen<Settings>("settings-changed", () => {
 
 (async () => {
   const [info, sync] = await Promise.all([api.onboardInfo().catch(() => null), api.syncStatus().catch(() => null)]);
+  if (portable) portableDir = (await api.dataDirInfo()).dir;
   S.info = info;
   S.syncOn = !!sync && sync.state !== "off";
   render();

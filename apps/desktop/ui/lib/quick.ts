@@ -1,6 +1,6 @@
 // 一句话直接保存：快捷框和桌面组件共用。一边打字一边预览会被理解成什么，回车后由 AI（或本地规则）拆开存好
 import { api, newNote, type Device, type Note, type Reminder } from "./api";
-import { guessNoteCat, parseLocal, saveParsed, smartParse, wholeTodo, type ParsedItem, type ParsedNote } from "./parse";
+import { guessNoteCat, inputProblem, ReminderInputError, parseLocal, saveParsed, smartParse, wholeTodo, type ParsedItem, type ParsedNote } from "./parse";
 import { friendlyDay, friendlyDT, isRecurring, NO_DATE, repeatLabel } from "@shared/util";
 
 /** 本地规则先猜一下：会不会记成提醒（几点、怎么重复、只在哪台电脑）、顺不顺便记笔记 */
@@ -9,6 +9,7 @@ export function guess(v: string, devices: Device[]) {
   const r = items.find((i) => i.type === "reminder");
   const rem = r && r.type === "reminder" ? r : undefined;
   return {
+    problem: inputProblem(items) || (rem?.due === NO_DATE ? rem.detail : ""),
     reminder: rem && {
       /** 待办写「待办」；只有日期的不写钟点 */
       when: (rem.due === NO_DATE ? "待办" : rem.allday ? friendlyDay(rem.due) : friendlyDT(rem.due)) + (isRecurring(rem.repeat) ? " · " + repeatLabel(rem.repeat, rem.due) : "") + (rem.urgent ? " · 紧急" : ""),
@@ -55,18 +56,46 @@ export interface Saved {
 
 /** 拆开存好；asNote 时只记成笔记，"todo" 时整句记成一条待办（快捷框里按 Tab 换的，需求-1.x 第 47.1 节）；带着的图片挂在记下的待办上（attachPics） */
 export async function quickSaveAll(v: string, useAI: boolean, devices: Device[], asNote: boolean | "todo" = false, pics: Pic[] = []): Promise<Saved> {
-  const res = asNote === "todo" ? { items: [wholeTodo(v)], error: undefined } : asNote ? { items: [noteOnly(v)], error: undefined } : await smartParse(v, useAI, 12000, devices);
-  const saved = await saveParsed(res.items);
-  if (pics.length) await attachPics(saved, v, pics);
-  return { items: res.items, ...saved, aiFailed: useAI && !asNote && !!res.error };
+  return createQuickSaver()(v, useAI, devices, asNote, pics);
+}
+
+/** 一个输入框只保留最近一次未完成的提交。相同内容重试时接着写，替换原句时重新解析。 */
+export function createQuickSaver() {
+  let pending: { text: string; mode: boolean | "todo"; saved: Saved; uploads: Map<Pic, string> } | undefined;
+  return async (v: string, useAI: boolean, devices: Device[], asNote: boolean | "todo" = false, pics: Pic[] = []): Promise<Saved> => {
+    if (!pending || pending.text !== v || pending.mode !== asNote) {
+      pending = undefined;
+      const res = asNote === "todo" ? { items: [wholeTodo(v)], error: undefined }
+        : asNote ? { items: [noteOnly(v)], error: undefined } : await smartParse(v, useAI, 12000, devices);
+      const saved: Saved = { items: res.items, reminders: [], notes: [], aiFailed: useAI && !asNote && !!res.error };
+      pending = { text: v, mode: asNote, saved, uploads: new Map() };
+    }
+    const { saved, uploads } = pending;
+    try {
+      await saveParsed(saved.items, saved);
+      if (pics.length) await attachPics(saved, v, pics, uploads);
+      pending = undefined;
+      return saved;
+    } catch (err) {
+      if (!saved.reminders.length && !saved.notes.length) {
+        pending = undefined;
+        throw err;
+      }
+      const why = err instanceof Error ? err.message : String(err);
+      const partial = saved.reminders.length + saved.notes.length < saved.items.length;
+      throw new ReminderInputError(`${partial ? "部分内容已保存" : "文字已保存，图片未传完"}（${why}），按回车继续。`);
+    }
+  };
 }
 
 /** 带着的图片（需求-1.x 第 47.1 节）：记下了待办（一句话的、按 Tab 记成待办的）就挂在第一条待办上；只记成了笔记就放进第一条笔记，
  *  接在正文后面；什么都没记下（只粘了图、没写字）就新建一条笔记放进去 */
-export async function attachPics(saved: { reminders: Reminder[]; notes: Note[] }, v: string, pics: Pic[]) {
+export async function attachPics(saved: { reminders: Reminder[]; notes: Note[] }, v: string, pics: Pic[], uploads = new Map<Pic, string>()) {
   const r = saved.reminders[0];
   if (r) {
-    for (const p of pics) await api.addReminderPic(p.bytes, p.mime, r.uid, p.name);
+    for (const p of pics) {
+      if (!uploads.has(p)) uploads.set(p, await api.addReminderPic(p.bytes, p.mime, r.uid, p.name));
+    }
     return;
   }
   let note = saved.notes[0];
@@ -75,7 +104,10 @@ export async function attachPics(saved: { reminders: Reminder[]; notes: Note[] }
     saved.notes.push(note);
   }
   const md: string[] = [];
-  for (const p of pics) md.push(`![](att:${await api.saveAttachment(p.bytes, p.mime, note.uid, p.name)})`);
+  for (const p of pics) {
+    if (!uploads.has(p)) uploads.set(p, await api.saveAttachment(p.bytes, p.mime, note.uid, p.name));
+    md.push(`![](att:${uploads.get(p)})`);
+  }
   saved.notes[saved.notes.indexOf(note)] = await api.saveNote({ ...note, body: [note.body.trim(), md.join("\n")].filter(Boolean).join("\n\n") });
 }
 

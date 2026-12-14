@@ -4,7 +4,7 @@
 
 use crate::{db, AppState};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::window::Color;
@@ -41,7 +41,12 @@ pub fn park(w: &WebviewWindow) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(KEEP_HIDDEN).await;
         if gen_of(w.label()) == gen && !w.is_visible().unwrap_or(true) {
-            let _ = w.destroy();
+            if w.label() == "main" {
+                let Ok(_saved) = crate::editors::flush(w.app_handle(), ["main".to_owned()].into()).await else { return };
+                if gen_of("main") == gen && !w.is_visible().unwrap_or(true) { let _ = w.destroy(); }
+            } else {
+                let _ = w.destroy();
+            }
         }
     });
 }
@@ -78,6 +83,9 @@ fn builder<'a>(app: &'a AppHandle, label: &'a str, url: &str) -> WebviewWindowBu
     let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into())).additional_browser_args(&args);
     // 测试副本（DINGMI_DATA_DIR）用自己的 WebView2 目录：不和装好的叮咪共用网页存储（比如快速记笔记的草稿），
     // 装好的叮咪开着时，带调试参数的测试副本也能启动（同一个目录下参数不同会创建失败）
+    if let Some(dir) = crate::portable::dir() {
+        return b.data_directory(dir.join("WebView2")).initialization_script("window.__DINGMI_PORTABLE__=true;");
+    }
     match crate::dev_data_dir() {
         Some(d) => b.data_directory(d.join("EBWebView")),
         None => b,
@@ -142,6 +150,16 @@ fn relaunch(app: &AppHandle, open_main: bool) {
     if ONCE.swap(true, Ordering::SeqCst) {
         return;
     }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(_saved) = crate::editors::prepare(&app).await {
+            relaunch_saved(&app, open_main);
+        }
+        ONCE.store(false, Ordering::SeqCst);
+    });
+}
+
+fn relaunch_saved(app: &AppHandle, open_main: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(RELAUNCH);
@@ -353,41 +371,101 @@ const QNOTE_W: f64 = 488.0;
 /// 开场白、收尾：卡片宽 420，两边各 28 留给阴影（U5）
 const CARD_W: f64 = 476.0;
 
-/// 快捷框网页最近一次回话的时间（毫秒）：打开时网页会来取选中的文字（take_flash_text）
-static FLASH_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+// 每次按键、托盘打开、2FA、主窗口搜索都换一个序号。迟到的取词结果不能影响下一次。
+static FLASH_REQUEST: AtomicU64 = AtomicU64::new(0);
+static FLASH_SEEN: AtomicU64 = AtomicU64::new(0);
 
-pub fn flash_seen() {
-    FLASH_SEEN.store(chrono::Local::now().timestamp_millis(), Ordering::Relaxed);
+#[derive(Clone, Copy)]
+pub struct FlashRequest {
+    pub id: u64,
+    pub started: Instant,
+    pub dispatched: Instant,
+}
+
+impl FlashRequest {
+    pub fn new() -> Self {
+        Self::at(Instant::now())
+    }
+
+    pub fn at(started: Instant) -> Self {
+        Self { id: FLASH_REQUEST.fetch_add(1, Ordering::SeqCst) + 1, started, dispatched: Instant::now() }
+    }
+
+    pub fn seen(&self) -> bool {
+        FLASH_SEEN.load(Ordering::Relaxed) == self.id
+    }
+
+    pub fn current(&self) -> bool {
+        FLASH_REQUEST.load(Ordering::SeqCst) == self.id
+    }
+}
+
+pub fn flash_seen(id: u64) {
+    FLASH_SEEN.fetch_max(id, Ordering::Relaxed);
 }
 
 pub fn toggle_flash(app: &AppHandle) {
+    toggle_request(app, FlashRequest::new());
+}
+
+pub fn toggle_request(app: &AppHandle, req: FlashRequest) {
     if let Some(w) = app.get_webview_window("flash") {
         if w.is_visible().unwrap_or(false) {
             crate::diag::log("快捷键", "快捷框开着，收起");
             let _ = w.hide();
-        } else {
-            place_flash(app, &w);
-            reveal(&w);
-            let _ = w.emit_to("flash", "flash-open", ());
-            crate::launcher::refresh_if_old(app);
-            check_flash(w);
+            return;
         }
+    }
+    show_flash(app, req);
+}
+
+/// 取词完成和超时都只走「显示」，不会在别的请求已经打开窗口后又把它关掉。
+pub fn show_flash(app: &AppHandle, req: FlashRequest) {
+    if !req.current() {
+        return;
+    }
+    if let Some(w) = app.get_webview_window("flash") {
+        let wait = req.started.elapsed().as_millis();
+        place_flash(app, &w);
+        if !req.current() {
+            return;
+        }
+        reveal(&w);
+        let shown = req.started.elapsed().as_millis();
+        if let Err(e) = w.emit_to("flash", "flash-open", req.id) {
+            crate::diag::log("快捷键", format!("快捷框通知失败：{e}"));
+        }
+        check_flash(req, wait, shown);
+        crate::launcher::refresh_if_old(app);
         return;
     }
     crate::diag::log("快捷键", "快捷框还没建好，现在建");
     // 还没建好（一般启动时就建好了）：先藏着建，网页准备好后自己显示（flash.ts）
-    build_flash(app, "flash.html#open");
+    let wait = req.started.elapsed().as_millis();
+    build_flash(app, &format!("flash.html#open-{}", req.id));
+    check_flash(req, wait, req.started.elapsed().as_millis());
 }
 
-/// 显示快捷框后过 1.5 秒核对一下：窗口是不是真的显示着、网页有没有回话。不对就记进日志（有时叫不出快捷框，需求-1.x 第 47 节）
-fn check_flash(w: WebviewWindow) {
-    let asked = chrono::Local::now().timestamp_millis();
+/// 只看本次网页的回话。正常开了又马上关掉，以前也会误报成「快捷框没出来」。
+fn check_flash(req: FlashRequest, wait: u128, shown: u128) {
+    let dispatch = req.dispatched.duration_since(req.started).as_millis();
+    let selection = wait.saturating_sub(dispatch);
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let visible = w.is_visible().unwrap_or(false);
-        let answered = FLASH_SEEN.load(Ordering::Relaxed) >= asked;
-        if !visible || !answered {
-            crate::diag::log("快捷键", format!("快捷框没出来：窗口{}显示着，网页{}回话", if visible { "" } else { "没" }, if answered { "" } else { "没" }));
+        for _ in 0..30 {
+            if !req.current() {
+                return;
+            }
+            if req.seen() {
+                let total = req.started.elapsed().as_millis();
+                if total >= 350 {
+                    crate::diag::log("快捷键", format!("快捷框偏慢：处理按键 {dispatch}ms，等取词 {selection}ms，显示窗口 {}ms，网页回话约 {}ms", shown - wait, total - shown));
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if req.current() && !req.seen() {
+            crate::diag::log("快捷键", format!("快捷框网页 1.5 秒没回话，处理按键 {dispatch}ms，等取词 {selection}ms，显示窗口 {}ms", shown - wait));
         }
     });
 }
@@ -419,16 +497,17 @@ fn build_flash(app: &AppHandle, url: &str) {
 /// 快捷框被拖到别处后记下的位置：kv 里 "工作区左上角 x,y,离工作区左上角 dx,dy"（物理像素）。
 /// 工作区左上角用来认是哪块屏幕：只在同一块屏幕上用，别的屏幕照旧默认位置。只属于这台电脑
 const FLASH_KV: &str = "flash_pos";
+static FLASH_POS: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn load_flash_pos(c: &rusqlite::Connection) {
+    *FLASH_POS.lock().unwrap() = db::kv_get(c, FLASH_KV);
+}
 
 /// 快捷框：鼠标所在那块屏幕，水平居中，框的顶边在屏幕高度 22% 处；拖到别处过就用拖到的位置。结果往下展开，顶边不动（U4）
 fn place_flash(app: &AppHandle, w: &WebviewWindow) {
     let (x, y, ww, wh, sf) = cursor_area(app);
     let sf = sf * scale_of("flash");
-    let saved = {
-        let st = app.state::<AppState>();
-        let c = st.db.lock().unwrap();
-        db::kv_get(&c, FLASH_KV)
-    };
+    let saved = FLASH_POS.lock().unwrap().clone();
     let mine = saved.and_then(|t| {
         let v: Vec<f64> = t.split(',').filter_map(|n| n.trim().parse().ok()).collect();
         (v.len() == 4 && v[0] == x && v[1] == y).then(|| (v[2], v[3]))
@@ -448,16 +527,21 @@ pub fn flash_moved(app: &AppHandle, w: &WebviewWindow) {
     let Some(m) = app.monitor_from_point(p.x as f64 + FLASH_W * sf / 2.0, p.y as f64 + 40.0 * sf).ok().flatten() else { return };
     let (x, y, ..) = area_of(&m);
     let st = app.state::<AppState>();
+    let pos = format!("{x},{y},{},{}", p.x as f64 - x, p.y as f64 - y);
+    *FLASH_POS.lock().unwrap() = Some(pos.clone());
     let c = st.db.lock().unwrap();
-    let _ = db::kv_set(&c, FLASH_KV, &format!("{x},{y},{},{}", p.x as f64 - x, p.y as f64 - y));
+    if FLASH_POS.lock().unwrap().as_ref() == Some(&pos) {
+        let _ = db::kv_set(&c, FLASH_KV, &pos);
+    }
 }
 
 /// 设置里「放回原位」：忘掉拖过的位置，开着的话马上挪回去
 pub fn flash_pos_reset(app: &AppHandle) {
+    *FLASH_POS.lock().unwrap() = None;
     {
         let st = app.state::<AppState>();
         let c = st.db.lock().unwrap();
-        let _ = db::kv_del(&c, FLASH_KV);
+        if FLASH_POS.lock().unwrap().is_none() { let _ = db::kv_del(&c, FLASH_KV); }
     }
     if let Some(w) = app.get_webview_window("flash").filter(|w| w.is_visible().unwrap_or(false)) {
         place_flash(app, &w);
@@ -632,9 +716,16 @@ pub fn fit(app: &AppHandle, w: &WebviewWindow, height: f64, dpr: f64) {
     let width = design_w(w.label()).map(|d| d * k).unwrap_or_else(|| {
         w.inner_size().ok().map(|s| s.width as f64 / w.scale_factor().unwrap_or(1.0)).unwrap_or(400.0)
     });
-    let height = height * k;
+    let mut height = height * k;
+    // 列表长或系统文字放大时，窗口不要比工作区还高。网页保留滚动，输入框仍可达。
+    if w.label() == "widget" {
+        if let Ok(Some(m)) = w.current_monitor() {
+            height = height.min(m.work_area().size.height as f64 / m.scale_factor());
+        }
+    }
     let _ = w.set_size(Size::Logical(LogicalSize::new(width, height)));
     match w.label() {
+        "widget" => widget_move(w, widget_pos(app)),
         "remind" => place_bottom_right(app, w, width, height),
         // 开场白、收尾能拖：已经显示出来的（可能被拖到别处了）只改高度，不挪回去
         "morning" | "wrap" if !w.is_visible().unwrap_or(false) => place_upper(app, w, width, height),
@@ -713,7 +804,12 @@ fn widget_pad(s: &crate::settings::Settings, glass: bool) -> (f64, f64) {
 fn widget_move(w: &WebviewWindow, card: PhysicalPosition<i32>) {
     let (side, top) = *WIDGET_PAD.lock().unwrap();
     let sf = w.scale_factor().unwrap_or(1.0) * scale_of("widget");
-    let _ = w.set_position(PhysicalPosition::new(card.x - (side * sf).round() as i32, card.y - (top * sf).round() as i32));
+    let mut y = card.y - (top * sf).round() as i32;
+    if let (Ok(Some(m)), Ok(size)) = (w.monitor_from_point(card.x as f64, card.y as f64), w.inner_size()) {
+        let wa = m.work_area();
+        y = y.clamp(wa.position.y, wa.position.y + wa.size.height.saturating_sub(size.height) as i32);
+    }
+    let _ = w.set_position(PhysicalPosition::new(card.x - (side * sf).round() as i32, y));
 }
 
 /// 组件的底：设置里开了毛玻璃（而且是 Windows 11）就上毛玻璃，不然是网页自己画的不透明卡片。
@@ -844,6 +940,17 @@ pub fn widget_place(app: &AppHandle, reset: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_flash_invalidates_late_clipboard_and_ack() {
+        let old = FlashRequest::new();
+        let new = FlashRequest::new();
+        assert!(!old.current());
+        assert!(new.current());
+        flash_seen(new.id);
+        flash_seen(old.id);
+        assert_eq!(FLASH_SEEN.load(Ordering::Relaxed), new.id);
+    }
 
     #[test]
     fn main_size_fits_small_screens() {

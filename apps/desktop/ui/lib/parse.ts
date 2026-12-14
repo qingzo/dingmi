@@ -1,7 +1,7 @@
 // 把一句话拆成提醒/笔记。优先用 AI，没有 Key 或出错时用这里的本地规则兜底。
 // 本地规则认哪些说法见 docs/方案/需求-0.2.md 第 8 节，测试句子在 parse.cases.ts（npm test）。
 import { api, errText, newNote, newReminder, type Device, type Note, type Reminder, type Repeat, type Tag } from "./api";
-import { addDays, fmtDT, NO_DATE, noteCatDef, noteCatList, parseDT, tagDef, tagList } from "@shared/util";
+import { addDays, fmtDT, NO_DATE, noteCatDef, noteCatList, parseDT, repeatLabel, tagDef, tagList } from "@shared/util";
 import { lunarLabel, toLunar } from "@shared/lunar";
 import { LAST_DAY, lastDayOfMonth, monthlyRule, normalize, weekday } from "@shared/recur";
 
@@ -19,6 +19,8 @@ export interface ParsedReminder {
   guess: string;
   /** 只说了哪天、没说几点：那天出现在「今天」里，不弹窗（due 是那天 09:00）。due 是 NO_DATE 的是待办 */
   allday: boolean;
+  /** 需要改写的输入，仅用于预览，不能直接保存。 */
+  invalid?: string;
 }
 export interface ParsedNote {
   type: "note";
@@ -53,6 +55,7 @@ function monthDaysOf(s: string): number[] {
       continue;
     }
     const d = x[2] ? LAST_DAY : cnNum(x[1]) ?? 0;
+    if (!x[2] && (d < 1 || d > 31)) return [];
     const prev = out[out.length - 1];
     if (span && prev && d > prev) for (let i = prev + 1; i < d && i <= 31; i++) out.push(i);
     if ((d >= 1 && d <= 31) || d === LAST_DAY) out.push(d);
@@ -65,14 +68,27 @@ const WEEK = "(?:周|星期|礼拜)";
 /** 每周几里的一天：「每周1、3、5」也认，但钟点里的数字不算——
  *  挨着的（「每周一10点」「每周二四19:00」的 1 是钟点），隔着空格的也一样（「每周二 4 点」的 4 是钟点，不是周四） */
 const WDCH = "(?:[一二三四五六日天]|[1-7](?!\\d|\\s*[:：.点时]))";
+// 「五点」不能算周五，但「周一三五 十点」里的五是星期。二十点单独排除。
+const WD_SHORT = `(?!二十[一二三四]?\\s*[点时])${WDCH}(?!\\s*(?:点|时|次|号|共|常))`;
+const WD_MORE = `(?:${WEEK}${WDCH}|${WD_SHORT})`;
+const WD_TAIL = `(?:\\s*[、，,和及与]?\\s*${WD_MORE})*`;
+const WD_RANGE = `\\s*(?:至|到|[-–~])\\s*${WD_MORE}`;
+function weekDays(text: string): number[] {
+  const days = [...new Set([...text].map(c => WDMAP[c]).filter(Boolean))];
+  if (!/至|到|[-–~]/.test(text)) return days.sort();
+  const [start, end = start] = days;
+  return [1, 2, 3, 4, 5, 6, 7].filter(d => start <= end ? d >= start && d <= end : d >= start || d <= end);
+}
 const PERIODS = "凌晨|早上|早晨|清早|上午|中午|下午|傍晚|晚上|夜里|夜间|深夜|半夜";
 /** 只说了"早上""晚上"时的钟点 */
 const PERIOD_HOUR: Record<string, number> = { 凌晨: 6, 早上: 9, 早晨: 9, 清早: 9, 上午: 9, 中午: 12, 下午: 15, 傍晚: 18, 晚上: 20, 夜里: 22, 夜间: 22, 深夜: 23, 半夜: 23 };
 const MINW = `半|一刻|三刻|\\d{1,2}|${CNUM}`;
+// 「五点整」中的整可以省去，「五点整理资料」中的整属于标题。
+const CLOCK_SUFFIX = "(?:钟|整(?!理|改|合|顿|修|备|装|体))?";
 /** 一个钟点：可以带"下午"，3 点 / 3 点半 / 15:30。分组：时段、时、分（冒号后）、分（点后） */
-const CLOCK = `(?:(${PERIODS})\\s*)?(\\d{1,2}|${CNUM})(?:\\s*[:：]\\s*(\\d{2})|\\s*[点时](?:钟|整)?(?:\\s*(${MINW})\\s*分?)?)`;
+const CLOCK = `(?:(${PERIODS})\\s*)?(\\d{1,2}|${CNUM})(?:\\s*[:：]\\s*(\\d{2})|\\s*[点时]${CLOCK_SUFFIX}(?:\\s*(${MINW})\\s*分?)?)`;
 /** 同上，但"点"可以省（时间段的一头："3-5 点"） */
-const CLOCK_OPT = `(?:(${PERIODS})\\s*)?(\\d{1,2}|${CNUM})(?:\\s*[:：]\\s*(\\d{2})|\\s*([点时])(?:钟|整)?(?:\\s*(${MINW})\\s*分?)?)?`;
+const CLOCK_OPT = `(?:(${PERIODS})\\s*)?(\\d{1,2}|${CNUM})(?:\\s*[:：]\\s*(\\d{2})|\\s*([点时])${CLOCK_SUFFIX}(?:\\s*(${MINW})\\s*分?)?)?`;
 const URGENT = /(?<!不)(?:有?急事|紧急|加急(?!件)|很急|非常重要|特别重要|很重要|千万|务必)/g;
 const WD_CN = ["日", "一", "二", "三", "四", "五", "六"];
 /** 截止只说了日期、截止就是今天时，当成几点截止 */
@@ -143,7 +159,7 @@ const addMonths = (d: Date, n: number) => {
   return new Date(first.getFullYear(), first.getMonth(), Math.min(d.getDate(), lastDayOfMonth(first)), d.getHours(), d.getMinutes());
 };
 const monthEnd = (y: number, m: number) => new Date(y, m + 1, 0);
-const validMD = (m: number, d: number) => m >= 1 && m <= 12 && d >= 1 && d <= 31;
+const validMD = (m: number, d: number, year = 2000) => m >= 1 && m <= 12 && d >= 1 && d <= new Date(year, m, 0).getDate();
 /** 公历月日：没写年份，已经过了就是明年 */
 const nextMD = (today: Date, m: number, d: number) => {
   const x = new Date(today.getFullYear(), m - 1, d);
@@ -196,7 +212,7 @@ function minuteOf(s: string | undefined): number {
 }
 
 function toClock(period: string, h: number, m: number, exact = false): Clock | null {
-  if (h > 24 || m > 59) return null;
+  if (h > 24 || (h === 24 && m !== 0) || m > 59) return null;
   if (exact && !period) return { h, m, period, exact };
   if (/下午|傍晚|晚上|夜里|夜间|深夜/.test(period) && h < 12) h += 12;
   else if (period === "中午" && h < 6) h += 12;
@@ -224,6 +240,16 @@ interface One {
 
 /** 本地规则：能识别常见的中文时间说法；devices 给了的话，也认"到公司提醒我"这类说法 */
 export function parseLocal(input: string, now = new Date(), devices: Device[] = []): ParsedItem[] {
+  try {
+    return splitInput(input, now, devices);
+  } catch (err) {
+    // 连续打字时也会进入这里。异常不能让界面保留上一次的预览或误存为待办。
+    console.error("提醒时间解析失败", err);
+    return [{ ...todoItem(input.trim()), invalid: "时间解析失败，请改写这句话或手动设置。" }];
+  }
+}
+
+function splitInput(input: string, now: Date, devices: Device[]): ParsedItem[] {
   let text = input.trim();
   if (!text) return [];
   // 待办和笔记分开（需求-1.x 第 47.1 节）：「笔记」开头的、好几行或者超过 40 个字的（粘进来的一大段多半是资料，
@@ -326,8 +352,42 @@ function splitEvents(text: string, now: Date): One[] {
   return [parseOne(text, now, null)];
 }
 
+// 对未支持的周期保留原句，不能将其中的「工作日」或「提醒我」单独拿来安排响铃。
+const monthlyWorkday = /每个?月的?\s*(?:倒数第?|第|最后|首)[一二两三四五六七八九十\d个和、最后第\s]*工作日(?!志)/;
+const shortInterval = /每(?:(?:天|日)\s*隔|隔?)\s*(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十]+)?\s*个?半?\s*(?:分钟|小时|钟头|刻钟|秒钟?)/;
+
+/** 存储的是响铃日。跨日提前时必须一起移动周期，否则后端会把日期重新对齐到事件日。 */
+function earlierRule(rule: Repeat, event: Date, alarm: Date): Repeat | null {
+  const shift = Math.round((+startOfDay(event) - +startOfDay(alarm)) / 86400000);
+  if (!shift || rule.kind === "daily" || rule.kind === "interval") return rule;
+  if (rule.kind === "weekdays" || rule.kind === "weekly") {
+    const days = rule.kind === "weekdays" ? [1, 2, 3, 4, 5] : rule.days;
+    // 隔周多选跨两个自然周时无法再用单个起始周表达。
+    if (rule.every > 1 && new Set(days.map(d => Math.floor((d - 1 - shift) / 7))).size > 1) return null;
+    return { ...rule, kind: "weekly", days: days.map(d => (d - 1 - (shift % 7) + 7) % 7 + 1).sort() };
+  }
+  if (rule.kind === "monthly") {
+    const days = rule.monthdays?.length ? rule.monthdays : [rule.monthday];
+    // 1 号提前一天永远是上个月最后一天。遇到短月时不能把「月底前 N 天」写死成某个号。
+    if (days.some(d => d > 28 || d < shift)) return null;
+    const shifted = monthlyRule(days.map(d => d === shift ? LAST_DAY : d - shift));
+    return shifted && { ...rule, ...shifted };
+  }
+  return null;
+}
+
 /** 理解一件事。prevDate：上一件事说的哪天（"明天上午开会，下午交报告"） */
 function parseOne(text: string, now: Date, prevDate: Date | null): One {
+  const blocked = (reason: string, unsupported = false): One => {
+    const item = todoItem(text);
+    if (unsupported) item.detail = `暂不支持${reason}，未设置提醒`;
+    else item.invalid = reason;
+    return { items: [item], hasWhen: true, title: text, date: null };
+  };
+  if (monthlyWorkday.test(text)) return blocked("按每月第几个工作日重复", true);
+  if (shortInterval.test(text)) return blocked("按小时或更短间隔重复", true);
+  const badDate = () => blocked("日期无效，请检查年月日。");
+  const badClock = () => blocked("时间无效，请检查小时和分钟。");
   let t = text;
   /** 找到第一个符合的说法，换成记号；accept 不认的跳过接着找 */
   /** keep：切掉后留下的字（"农历生日正月初三"留下"生日"） */
@@ -379,29 +439,33 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
   } else if (cut(/每年的?今天/)) repeat = { ...repeat, kind: "yearly", month: now.getMonth() + 1, monthday: now.getDate() };
   else if ((m = cut(new RegExp(`每年的?\\s*${NUM}\\s*月\\s*${NUM}\\s*[日号]?`)))) {
     const mon = cnNum(m[1]) ?? 0, day = cnNum(m[2]) ?? 0;
-    if (validMD(mon, day)) repeat = { ...repeat, kind: "yearly", month: mon, monthday: day };
+    if (!validMD(mon, day)) return badDate();
+    repeat = { ...repeat, kind: "yearly", month: mon, monthday: day };
   } else if (cut(/每个?月的?(?:最后一天|月底|月末|底)/)) repeat = { ...repeat, kind: "month_last" };
   else if ((m = cut(new RegExp(`每个?月的?(?:第\\s*([一二三四五1-5])\\s*个|(最后一?)个?)\\s*${WEEK}([一二三四五六日天])`)))) {
     repeat = { ...repeat, kind: "month_nth", nth: m[2] !== undefined ? -1 : cnNum(m[1]) ?? 1, days: [WDMAP[m[3]]] };
-  } else if ((m = cut(new RegExp(`(?:隔周|每隔\\s*(${NUMS})\\s*个?${WEEK}|每\\s*(${NUMS})\\s*个?${WEEK})的?\\s*(?:${WEEK}(${WDCH}(?:\\s*[、，,和及与]?\\s*${WEEK}?${WDCH})*))?`)))) {
-    // 隔周、每隔一周 = 每两周，每隔两周 = 每三周（隔开几周再来一次）
+  } else if ((m = cut(new RegExp(`(?:隔周|每隔\\s*(${NUMS})\\s*个?${WEEK}|每\\s*(${NUMS})\\s*个?${WEEK})的?\\s*(${WD_MORE}(?:${WD_RANGE}|${WD_TAIL}))?`)))) {
+    // 隔周、每隔一周 = 每两周，每隔两周 = 每三周。简写也允许多选和范围。
     const n = m[1] !== undefined ? (cnNum(m[1]) ?? 1) + 1 : m[2] !== undefined ? cnNum(m[2]) ?? 1 : 2;
-    const days = m[3] ? [...new Set([...m[3]].map((c) => WDMAP[c]).filter(Boolean))].sort() : [weekdayOf(now)];
+    const days = m[3] ? weekDays(m[3]) : [weekdayOf(now)];
     repeat = { ...repeat, kind: "weekly", days, every: n > 1 ? n : 0 };
   } else if ((m = cut(new RegExp(`每(隔)?\\s*${NUM}\\s*天`)))) {
     // 每 3 天 = 3 天一次；每隔一天 = 隔开一天 = 2 天一次
     repeat = { ...repeat, kind: "interval", every: (cnNum(m[2]) ?? 1) + (m[1] ? 1 : 0) };
-  }
-  else if ((m = cut(new RegExp(`每个?${WEEK}(${WDCH}(?:\\s*[、，,和及与]?\\s*${WEEK}?${WDCH})*)`)))) {
-    const days = [...new Set([...m[1]].map((c) => WDMAP[c]).filter(Boolean))].sort();
-    repeat = { ...repeat, kind: "weekly", days };
+  } else if (cut(/每[个逢]?周末/)) {
+    repeat = { ...repeat, kind: "weekly", days: [6, 7] };
+  } else if ((m = cut(new RegExp(`每[个逢]?${WEEK}(${WDCH}(?:${WD_RANGE}|${WD_TAIL}))(?:每天)?`)))) {
+    const days = weekDays(m[1]);
+    repeat = /至|到|[-–~]/.test(m[1]) && days.join() === "1,2,3,4,5"
+      ? { ...repeat, kind: "weekdays" } : { ...repeat, kind: "weekly", days };
   } else if ((m = cut(new RegExp(`每个?月的?\\s*${MDAY}(?:\\s*(?:和|、|，|,|跟|及|到|至|-|–|~)\\s*${MDAY})*(?<=[号日底末天])`)))) {
     // 每月 1、5、7 号，每月 1 号到 10 号，每月 15 号和月底：一条提醒，好几天（需求-1.x 第 47.4 节）
     const mr = monthlyRule(monthDaysOf(m[0].replace(/^每个?月的?/, "")));
-    if (mr) repeat = { ...repeat, ...mr };
+    if (!mr) return badDate();
+    repeat = { ...repeat, ...mr };
   }
-  else if (cut(/(?:每个?)?工作日(?!志)(?:每天)?|周一到周五(?:每天)?|周一至周五(?:每天)?/)) repeat = { ...repeat, kind: "weekdays" };
-  else if ((m = cut(/每(?:天|日|晚|早)(?:的)?/))) {
+  else if (cut(/(?:每[个逢]?)?工作日(?!志)(?:每天)?|周一到周五(?:每天)?|周一至周五(?:每天)?/)) repeat = { ...repeat, kind: "weekdays" };
+  else if ((m = cut(/(?:每(?:天|日|晚|早)|天天)(?:的)?/))) {
     repeat = { ...repeat, kind: "daily" };
     if (/晚/.test(m[0])) periodHint = "晚上";
     if (/早/.test(m[0])) periodHint = "早上";
@@ -420,10 +484,17 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
   if (!date) {
     if ((m = cut(new RegExp(`(\\d{4})\\s*年\\s*${NUM}\\s*月\\s*${NUM}\\s*[日号]?`))) || (m = cut(/(?<!\d)(\d{4})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})(?!\d)/))) {
       const mon = cnNum(m[2]) ?? 0, day = cnNum(m[3]) ?? 0;
-      if (validMD(mon, day)) date = new Date(+m[1], mon - 1, day);
+      if (!validMD(mon, day, +m[1])) return badDate();
+      date = new Date(+m[1], mon - 1, day);
     } else if ((m = cut(new RegExp(`明年\\s*${NUM}\\s*月\\s*${NUM}\\s*[日号]?`)))) {
       const mon = cnNum(m[1]) ?? 0, day = cnNum(m[2]) ?? 0;
-      if (validMD(mon, day)) date = new Date(now.getFullYear() + 1, mon - 1, day);
+      if (!validMD(mon, day, now.getFullYear() + 1)) return badDate();
+      date = new Date(now.getFullYear() + 1, mon - 1, day);
+    } else if (recurring && (m = cut(new RegExp(`(明年|今年|\\d{4}年)\\s*${NUM}\\s*月(?=\\s*(?:开始|起))`)))) {
+      const year = m[1] === "明年" ? now.getFullYear() + 1 : m[1] === "今年" ? now.getFullYear() : parseInt(m[1], 10);
+      const mon = cnNum(m[2]) ?? 0;
+      if (!validMD(mon, 1)) return badDate();
+      date = new Date(year, mon - 1, 1);
     }
   }
 
@@ -439,13 +510,12 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
     const g = [...m];
     const start = toClock(g[1] ?? "", cnNum(g[2])!, g[3] ? +g[3] : minuteOf(g[5]), !!g[3]);
     const end = toClock(g[6] ?? g[1] ?? "", cnNum(g[7])!, g[8] ? +g[8] : minuteOf(g[10]), !!g[8]);
-    if (start && end) {
-      let len = end.h * 60 + end.m - (start.h * 60 + start.m);
-      if (len <= 0 && end.h < 12) len += 720;
-      if (len > 0) {
-        clocks = [start];
-        rangeLen = len;
-      }
+    if (!start || !end) return badClock();
+    let len = end.h * 60 + end.m - (start.h * 60 + start.m);
+    if (len <= 0 && end.h < 12) len += 720;
+    if (len > 0) {
+      clocks = [start];
+      rangeLen = len;
     }
   }
 
@@ -502,9 +572,10 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
       }
     } else if ((m = cut(/下个?月的?(?:底|末)/))) date = monthEnd(now.getFullYear(), now.getMonth() + 1);
     else if ((m = cut(new RegExp(`(下|这|本)个?月的?\\s*${NUM}\\s*[号日]`)))) {
-      const day = cnNum(m[2]) ?? 1;
+      const day = cnNum(m[2]) ?? 0;
       date = new Date(now.getFullYear(), now.getMonth() + (m[1] === "下" ? 1 : 0), day);
       if (date < today) date = new Date(now.getFullYear(), now.getMonth() + 1, day);
+      if (date.getDate() !== day) return badDate();
     } else if (cut(/下个?月初?/)) {
       date = new Date(now.getFullYear(), now.getMonth() + 1, 1);
       if (!/月初/.test(text)) vague = "month";
@@ -520,7 +591,9 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
       roll = new Date(now.getFullYear() + 1, 11, 31);
     } else if ((m = cut(new RegExp(`${NUM}\\s*月\\s*${NUM}\\s*[日号]?`)))) {
       const mon = cnNum(m[1]) ?? 0, day = cnNum(m[2]) ?? 0;
-      if (validMD(mon, day)) date = nextMD(today, mon, day);
+      if (!validMD(mon, day)) return badDate();
+      date = nextMD(today, mon, day);
+      if (date.getMonth() !== mon - 1) return badDate();
     } else if ((m = cut(/(?<![\d/.:：-])(\d{1,2})\s*\/\s*(\d{1,2})(?![\d/.])/, (x) => validMD(+x[1], +x[2])))) date = nextMD(today, +m[1], +m[2]);
     else if ((m = cut(/(?<![\d/.:：-])(\d{1,2})-(\d{1,2})(?![\d/.:：-]|\s*[点时])/, (x) => validMD(+x[1], +x[2])))) date = nextMD(today, +m[1], +m[2]);
     else if (
@@ -530,10 +603,9 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
       date = nextMD(today, +m[1], +m[2]);
     else if ((m = cut(new RegExp(`(?<![月\\d./])${NUM}\\s*[号日](?![子线楼门床位机桌房厅柜元])`)))) {
       const day = cnNum(m[1]) ?? 0;
-      if (day >= 1 && day <= 31) {
-        date = new Date(now.getFullYear(), now.getMonth(), day);
-        if (date < today) date = new Date(now.getFullYear(), now.getMonth() + 1, day);
-      }
+      date = new Date(now.getFullYear(), now.getMonth(), day);
+      if (date < today) date = new Date(now.getFullYear(), now.getMonth() + 1, day);
+      if (date.getDate() !== day) return badDate();
     }
   }
   const explicitDate = !!date;
@@ -542,7 +614,7 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
   // ---------- 钟点 ----------
   if (!clocks.length) {
     // 几个钟点："明天 9 点和下午 3 点各提醒一次""每天早晚各一次"
-    const ONE = `(?:(?:${PERIODS})\\s*)?(?:\\d{1,2}|${CNUM})(?:\\s*[:：]\\s*\\d{2}|\\s*[点时](?:钟|整)?(?:\\s*(?:${MINW})\\s*分?)?)|(?:${PERIODS})`;
+    const ONE = `(?:(?:${PERIODS})\\s*)?(?:\\d{1,2}|${CNUM})(?:\\s*[:：]\\s*\\d{2}|\\s*[点时]${CLOCK_SUFFIX}(?:\\s*(?:${MINW})\\s*分?)?)|(?:${PERIODS})`;
     if ((m = cut(/早中晚(?=\s*各)/))) clocks = ["早上", "中午", "晚上"].map((p) => toClock(p, PERIOD_HOUR[p], 0)!);
     else if ((m = cut(/早晚(?=\s*各)/))) clocks = ["早上", "晚上"].map((p) => toClock(p, PERIOD_HOUR[p], 0)!);
     else if ((m = cut(new RegExp(`(?:${ONE})(?:\\s*(?:和|跟|与|及|以及|还有|、|，|,)\\s*(?:${ONE}))+`)))) {
@@ -550,10 +622,9 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
       for (const part of m[0].split(/\s*(?:和|跟|与|以及|及|还有|、|，|,)\s*/)) {
         const pm = part.match(new RegExp(`^${CLOCK}$`));
         const c = pm ? clockOf([...pm], 1, inherit) : PERIOD_HOUR[part] !== undefined ? toClock(part, PERIOD_HOUR[part], 0) : null;
-        if (c) {
-          clocks.push(c);
-          inherit = c.period || inherit;
-        }
+        if (!c) return badClock();
+        clocks.push(c);
+        inherit = c.period || inherit;
       }
     }
     // "各提醒一次""各吃一次药"：去掉"各""一次"，留下中间的字
@@ -573,7 +644,8 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
     }
     if (m) {
       const c = clockOf([...m], 1, period);
-      if (c) clocks = [c];
+      if (!c) return badClock();
+      clocks = [c];
     } else if (period) clocks = [toClock(period, PERIOD_HOUR[period] ?? 9, 0)!];
   }
   const hasClock = clocks.length > 0;
@@ -658,7 +730,9 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
     const day = vague === "tomorrow" ? addDays(today, 1) : vague === "days" ? addDays(today, 3) : startOfDay(date ?? today);
     for (let i = 0; i < dues.length; i++) dues[i] = at(day, hasClock ? dues[i].getHours() : 9, hasClock ? dues[i].getMinutes() : 0);
     guess = `没听清具体时间，先定在${whenWord(dues[0], now)}`;
-  } else if (vague === "month" || vague === "week") guess = `没听清具体时间，先定在${whenWord(dues[0], now)}`;
+  } else if ((vague === "month" || vague === "week") && !recurring) {
+    guess = `没听清具体时间，先定在${whenWord(dues[0], now)}`;
+  }
 
   for (const d of dues) repeats.push([repeat, d]);
   if (rangeLen && repeats[0]) details.push(`${hm(repeats[0][1])}–${hm(addMin(repeats[0][1], rangeLen))}`);
@@ -667,16 +741,25 @@ function parseOne(text: string, now: Date, prevDate: Date | null): One {
   // 周期的、提前几分钟几小时的只记提前那一条
   const both = ahead >= 1440 && !recurring;
   for (const [rule, due0] of repeats) {
-    let due = due0;
+    const event = recurring && ahead ? normalize(rule, due0, addMin(now, ahead)) : due0;
+    let due = event;
+    let alarmRule = rule;
     const detail = [...details];
     const name = title || "时间到了";
     if (ahead) {
-      detail.push(`事情本身在 ${due.getMonth() + 1}月${due.getDate()}日${hasClock || rel ? " " + hm(due) : ""}`);
-      due = addMin(due, -ahead);
+      const eventDay = recurring ? repeatLabel(rule) : `${event.getMonth() + 1}月${event.getDate()}日`;
+      detail.push(`事情本身在 ${eventDay}${hasClock || rel || recurring ? " " + hm(event) : ""}`);
+      due = addMin(event, -ahead);
+      if (recurring) {
+        const shifted = earlierRule(rule, event, due);
+        if (!shifted) return blocked("此周期跨日提前，请直接设置实际响铃日期", true);
+        alarmRule = shifted;
+      }
       // 记两条时提前那天已经过了（今天说「明天升级，提前两天准备」）：10 分钟后提醒，不然一存就是过点了
       if (both && due <= now) due = ceil5(addMin(now, 10));
     }
-    one.items.push({ type: "reminder", title: both && title ? `准备：${title}` : name, detail: detail.join("，"), tag, due: fmtDT(due), repeat: rule, urgent, only_on: [], guess, allday });
+    if (recurring && (vague === "month" || vague === "week")) guess = `从${whenWord(due, now)}开始提醒`;
+    one.items.push({ type: "reminder", title: both && title ? `准备：${title}` : name, detail: detail.join("，"), tag, due: fmtDT(due), repeat: alarmRule, urgent, only_on: [], guess, allday });
     if (both) {
       // 当天：说了几点的到点弹，只说了哪天的那天放在「今天」里
       const day = !hasClock && !rel;
@@ -813,42 +896,91 @@ export function fixLunar(items: ParsedItem[], text: string, now: Date, devices: 
   return items;
 }
 
+export class ReminderInputError extends Error {}
+
+/** 直接保存和预览共用。已过期的单次时间必须重新确认，只有日期的待办仍可记在今天。 */
+export function inputProblem(items: ParsedItem[], now = new Date()): string {
+  for (const it of items) {
+    if (it.type !== "reminder") continue;
+    if (it.invalid) return it.invalid;
+    if (it.due !== NO_DATE && !it.allday && it.repeat.kind === "none" && it.due <= fmtDT(now))
+      return "时间已过，请选择未来时间";
+  }
+  return "";
+}
+
 /** 有 Key 先问 AI，失败就用本地规则。devices：同步过的电脑，用来理解"到公司提醒我" */
 export async function smartParse(text: string, useAI: boolean, timeoutMs = 20000, devices: Device[] = []): Promise<ParseResult> {
-  const local = () => parseLocal(text, new Date(), devices);
-  if (useAI && !forcedNote(text)) {
+  const now = new Date();
+  const local = parseLocal(text, now, devices);
+  const blocked = inputProblem(local, now) || local.some(it => it.type === "reminder" && it.due === NO_DATE && it.detail);
+  if (useAI && !forcedNote(text) && !blocked) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const raw = await Promise.race([
         api.aiParse(text, devices.map((d) => d.name)),
-        new Promise((_, rej) => setTimeout(() => rej("AI 响应太慢，先用本地规则"), timeoutMs)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject("AI 响应太慢，先用本地规则"), timeoutMs);
+        }),
       ]);
-      const items = fixLunar(normalizeAI(raw, devices), text, new Date(), devices);
+      const items = fixLunar(normalizeAI(raw, devices, now), text, now, devices);
+      // 本地预览中的明确周期和首次响铃优先。模型可以改写标题，不能让开始日提前或漏掉隔周。
+      if (local.some(it => it.type === "reminder" && it.repeat.kind !== "none")) {
+        const aiReminders = items.filter((it): it is ParsedReminder => it.type === "reminder");
+        const localReminders = local.filter((it): it is ParsedReminder => it.type === "reminder");
+        // 多条结果顺序或数量不一致时，避免把时间错配给其他事项。
+        if (items.length !== local.length || aiReminders.length !== localReminders.length || (localReminders.length > 1 &&
+          localReminders.some((it, i) => it.title !== aiReminders[i].title))) {
+          return { items: local, source: "local", error: "AI 拆分与预览不一致" };
+        }
+        for (const [i, it] of localReminders.entries()) {
+          if (it.repeat.kind === "none") continue;
+          const ai = aiReminders[i];
+          ai.repeat = it.repeat;
+          ai.due = it.due;
+          ai.allday = false;
+          ai.guess = it.guess;
+          if (it.detail && !ai.detail.includes(it.detail)) ai.detail = [it.detail, ai.detail].filter(Boolean).join("\n");
+        }
+      }
       // AI 没认出地点、本地规则认出来了，用本地的
       const place = matchPlace(text, devices);
       for (const it of items) if (it.type === "reminder" && !it.only_on.length) it.only_on = place.only_on;
       if (items.length) return { items, source: "ai" };
-      return { items: local(), source: "local", error: "AI 没理解出内容" };
+      return { items: local, source: "local", error: "AI 没理解出内容" };
     } catch (e) {
-      return { items: local(), source: "local", error: errText(e) };
+      return { items: local, source: "local", error: errText(e) };
+    } finally {
+      clearTimeout(timer);
     }
   }
-  return { items: local(), source: "local" };
+  return { items: local, source: "local" };
+}
+
+/** 快捷框、随手记预览和手动填写用同一个字段映射。 */
+export function parsedReminder(it: ParsedReminder): Reminder {
+  return newReminder({
+    title: it.title, detail: it.detail, tag: it.tag, due_at: it.due, repeat: it.repeat,
+    urgent: it.urgent, only_on: it.only_on, vague: !!it.guess, allday: it.allday,
+  });
 }
 
 /** 保存拆出来的条目；笔记 link=true 时挂到同一批的第一条提醒上。说得含糊的提醒标上 vague。回存好的（快捷框撤销时用） */
-export async function saveParsed(items: ParsedItem[]): Promise<{ reminders: Reminder[]; notes: Note[] }> {
-  const reminders: Reminder[] = [];
-  const notes: Note[] = [];
-  for (const it of items) {
-    if (it.type !== "reminder") continue;
-    const saved = await api.saveReminder(
-      newReminder({ title: it.title, detail: it.detail, tag: it.tag, due_at: it.due, repeat: it.repeat, urgent: it.urgent, only_on: it.only_on, vague: !!it.guess, allday: it.allday }),
-    );
+export async function saveParsed(
+  items: ParsedItem[],
+  saved: { reminders: Reminder[]; notes: Note[] } = { reminders: [], notes: [] },
+) {
+  // 按写入顺序保留已成功的部分。重试前只校验尚未保存的提醒。
+  const { reminders, notes } = saved;
+  const pending = items.filter((it): it is ParsedReminder => it.type === "reminder").slice(reminders.length);
+  const problem = inputProblem(pending);
+  if (problem) throw new ReminderInputError(problem);
+  for (const it of pending) {
+    const saved = await api.saveReminder(parsedReminder(it));
     reminders.push(saved);
   }
   const firstReminderId = reminders[0]?.id ?? null;
-  for (const it of items) {
-    if (it.type !== "note") continue;
+  for (const it of items.filter((it): it is ParsedNote => it.type === "note").slice(notes.length)) {
     notes.push(await api.saveNote(newNote({ title: it.title, body: it.body, tag: it.tag, reminder_id: it.link ? firstReminderId : null })));
   }
   return { reminders, notes };

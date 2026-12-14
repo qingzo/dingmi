@@ -1,8 +1,8 @@
 // 手机版的数据：和电脑端同步的记录格式（apps/desktop/src-tauri/src/sync/records.rs）、周期提醒（recur.rs）、版本号（clock.rs）。
 // 字段名和取值都要和电脑端一模一样，电脑端才认得手机改过的记录。
 import { resetSubs } from "@shared/md";
-import { isRecurring, nextAfter, type RepeatRule } from "@shared/recur";
-import { runMs } from "@shared/util";
+import { isRecurring, nextAfter, normalize, type RepeatRule } from "@shared/recur";
+import { isPaused, isRunning, NO_DATE, isUndated, runMs } from "@shared/util";
 
 /** 格式见 docs/方案/同步方案.md 4.2；month、nth 是 0.2 加的，旧记录没有 */
 export type Repeat = RepeatRule;
@@ -206,6 +206,42 @@ export function blankReminder(due_at: string): SReminder {
     last_done_at: null, completed_at: null, only_on: [], created_at: now, updated_at: now, deleted_at: null, purged: false,
     note_uid: null, todo: null,
   };
+}
+
+type Edits = Pick<SReminder, "title" | "detail" | "tag" | "urgent" | "due_at" | "repeat" | "allday">;
+
+/** 编辑期间可能已经收到另一台设备的更新。只提交表单真正修改的字段。 */
+export function mergeReminderEdit(base: SReminder, latest: SReminder | undefined, edits: Edits, timeChanged: boolean, now = new Date()): SReminder {
+  if (!latest || latest.uid !== base.uid || latest.purged || latest.deleted_at)
+    throw new Error("这条提醒已被删除，请先复制修改的内容。");
+  const result = { ...latest };
+  const conflict = () => new Error("其他设备也修改了同一项，请复制修改的内容，重新打开后核对。");
+  const apply = <K extends "title" | "detail" | "tag" | "urgent">(key: K) => {
+    if (edits[key] === base[key]) return;
+    if (latest[key] !== base[key] && latest[key] !== edits[key]) throw conflict();
+    const fields: Edits = result;
+    fields[key] = edits[key];
+  };
+  apply("title"); apply("detail"); apply("tag"); apply("urgent");
+  if (!timeChanged) return result;
+  const schedule = (r: SReminder) => {
+    const rule = r.repeat;
+    return JSON.stringify([r.due_at, !!r.allday, rule.kind, rule.days, rule.monthday, rule.every,
+      rule.month ?? 0, rule.nth ?? 0, rule.monthdays ?? [], r.done, r.last_done_at]);
+  };
+  if (schedule(latest) !== schedule(base)) throw conflict();
+  const input = parseDT(edits.due_at);
+  if (!input) throw new Error("时间格式不对");
+  const paused = isPaused(latest) && isRecurring(edits.repeat);
+  const due = normalize(edits.repeat, input, paused ? new Date(input.getTime() - 60_000) : now);
+  result.due_at = fmtMin(due);
+  result.repeat = edits.repeat;
+  result.allday = edits.allday;
+  result.snoozed_until = paused ? NO_DATE : isRunning(latest) ? latest.snoozed_until : null;
+  result.done = !isRecurring(edits.repeat) && latest.done && (isUndated(result) || due <= now);
+  if (!result.done) result.completed_at = null;
+  result.vague = !!latest.vague && result.due_at === latest.due_at;
+  return result;
 }
 
 /** 完成一条提醒：一次性的标记完成，周期的排到下一次 */

@@ -17,8 +17,9 @@ export interface HitState {
 /** 认出来的提醒；不该出（没输同步密码、存成笔记、带了图片文件、没认出提醒）时是空的 */
 export function reminderHits(text: string, st: HitState, now = new Date()): ParsedReminder[] {
   if (!st.unlocked || st.noteMode || st.files > 0 || !text.trim()) return [];
-  // 只出带时间的：没时间的（待办、笔记）照旧发到电脑上
-  return parseLocal(text, now).filter(hasTime);
+  // 带错误提示的条目也交给页面，不能把同一句中其余的时间单独存下来。
+  return parseLocal(text, now).filter((i): i is ParsedReminder =>
+    i.type === "reminder" && (!!i.invalid || !!i.detail || hasTime(i)));
 }
 
 /** 存的时候用的时间和重复：照编辑面板保存时一样，排到下一次（显示和存的是同一个） */

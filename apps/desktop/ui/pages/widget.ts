@@ -1,5 +1,5 @@
 // 桌面组件（UI设计.md U8、design/ui/u8-widget.html）：贴在桌面上的一张卡片，团子猫从顶边探头；
-// 从上到下是日期和件数、下一条、今天、待看、常用、输入框。默认不透明，设置里开了「毛玻璃」才透出壁纸（desk.rs）
+// 从上到下是日期和件数、下一条、今天、没定时间、待看、常用、输入框。默认不透明，设置里开了「毛玻璃」才透出壁纸（desk.rs）
 import "../styles/ui.css";
 import "../styles/widget.css";
 import { isDark, mascotOn, onModeChange } from "../lib/look";
@@ -10,16 +10,18 @@ import { plain } from "@shared/md";
 import { cat, type CatMood } from "@shared/mascot";
 import { icon, type IconName } from "@shared/icons";
 import { editPins, initPins, setPinsConfig } from "../lib/pins";
-import { guess, picKey, quickSaveAll, type Pic } from "../lib/quick";
+import { ReminderInputError } from "../lib/parse";
+import { createQuickSaver, guess, picKey, type Pic } from "../lib/quick";
 import { T } from "../text/widget";
 import {
-  $, addDays, ago, clockText, dayStr, durText, esc, fireAt, friendlyDT, isLate, isRecurring, isRunning, isUndated, NO_DATE, noteCatDef, parseDT, runMs, setNoteCats, setTags, tagColor, timeOf, weekdayCn,
+  $, addDays, ago, clockText, dayStr, durText, esc, fireAt, friendlyDT, isLate, isPaused, isRecurring, isRunning, isUndated, undatedTasks, NO_DATE, noteCatDef, parseDT, ringsHere, runMs, setNoteCats, setTags, tagColor, timeOf, weekdayCn,
 } from "@shared/util";
 
 const win = getCurrentWindow();
 /** 「今天」最多几行，「待看」最多几条 */
 const MAX_TODAY = 6;
 const MAX_TOREAD = 3;
+const MAX_UNDATED = 3;
 const TOREAD = "toread";
 
 const S = {
@@ -116,8 +118,9 @@ setInterval(() => {
 function renderNext() {
   const now = new Date();
   // 正在做的放在上面那块，不算下一条
+  const me = S.devices.find(d => d.me)?.uid;
   const next = S.reminders
-    .filter((r) => !r.done && !r.allday && !isUndated(r) && !isRunning(r) && (parseDT(fireAt(r)) ?? now) > now)
+    .filter((r) => ringsHere(r, me) && !r.done && !r.allday && !isPaused(r) && !isUndated(r) && !isRunning(r) && (parseDT(fireAt(r)) ?? now) > now)
     .sort((a, b) => fireAt(a).localeCompare(fireAt(b)))[0];
   const box = $("#next");
   box.hidden = !next || hiddenPart("next");
@@ -143,7 +146,7 @@ function remRow(r: Reminder, done: boolean) {
     ? (r.used_sec ? `<span class="used">${T.used(durText(r.used_sec))}</span> ` : "") + timeOf(r.completed_at ?? r.last_done_at ?? f)
     : isRunning(r)
       ? `<span class="runtm"><span class="pulse"></span>${durText(runMs(r) / 1000)}</span>`
-      : pastDay(f) || (r.allday ? T.allDay : timeOf(f));
+      : isUndated(r) ? "" : pastDay(f) || (r.allday ? T.allDay : timeOf(f));
   return `<div class="it${done ? " done" : ""}${fixed ? " fixed" : ""}" data-rid="${r.id}">
     <button class="task" data-chk="${r.id}" aria-label="${done ? T.undo : T.done}">${icon("check")}</button>
     <span class="t">${esc(r.title)}</span><span class="tm num${late ? " late" : ""}">${time}</span></div>`;
@@ -205,14 +208,26 @@ function renderToread() {
     : `<div class="none">${esc(T.noToread(c.name))}</div>`;
 }
 
+function renderUndated() {
+  const tasks = undatedTasks(S.reminders);
+  const box = $("#sec-undated");
+  box.hidden = !tasks.length || hiddenPart("undated");
+  if (box.hidden) return;
+  blockHead("undated", "list-todo", T.undated(tasks.length));
+  const more = tasks.length - MAX_UNDATED;
+  $("#undated").innerHTML = tasks.slice(0, MAX_UNDATED).map(r => remRow(r, false)).join("") +
+    (more > 0 ? `<button class="morelink" data-go="todos">${T.moreUndated(more)}</button>` : "");
+}
+
 function render() {
   for (const el of document.querySelectorAll<HTMLElement>("[data-part]")) el.hidden = hiddenPart(el.dataset.part!);
-  for (const id of ["today", "toread", "pins"]) $(`#sec-${id}`).classList.toggle("closed", folded.includes(id));
+  for (const id of ["today", "undated", "toread", "pins"]) $(`#sec-${id}`).classList.toggle("closed", folded.includes(id));
   blockHead("pins", "pin", T.pins);
   $<HTMLElement>('[data-m="pins"]').hidden = hiddenPart("pins");
   renderRun();
   renderNext();
   renderToday();
+  renderUndated();
   renderToread();
 }
 
@@ -351,6 +366,7 @@ $("#w").addEventListener("click", async (e) => {
   const fold = el.closest<HTMLElement>("[data-fold]");
   if (fold) return setFold(fold.dataset.fold!, !folded.includes(fold.dataset.fold!));
   const go = el.closest<HTMLElement>("[data-go]");
+  if (go?.dataset.go === "todos") return api.openMainNav("todos");
   if (go) return go.dataset.go === "today" ? api.openMainNav("today") : api.openMainNav("notes", undefined, undefined, TOREAD);
   const rem = el.closest<HTMLElement>("[data-rid]");
   if (rem) return api.openMainNav("reminders", undefined, Number(rem.dataset.rid));
@@ -383,6 +399,7 @@ let preTimer = 0;
 /** 粘的截图（需求-1.x 第 47.2 节）：和快捷框一样最多 4 张、同一张不重复；地方小，输入框下面只写「已粘 N 张图」 */
 const PICS_MAX = 4;
 const pics: Pic[] = [];
+const saveQuick = createQuickSaver();
 function renderPics() {
   const box = $("#wpics");
   box.hidden = !pics.length;
@@ -405,7 +422,7 @@ inp.addEventListener("paste", async (e) => {
   renderPics();
 });
 $("#wpics").addEventListener("click", (e) => {
-  if (!(e.target as HTMLElement).closest("[data-picsdrop]")) return;
+  if (S.busy || !(e.target as HTMLElement).closest("[data-picsdrop]")) return;
   pics.length = 0;
   renderPics();
   inp.focus();
@@ -415,6 +432,7 @@ $("#wpics").addEventListener("click", (e) => {
 function preview(v: string) {
   if (!v) return "";
   const g = guess(v, S.devices);
+  if (g.problem) return `<span style="color:var(--warn)">${esc(g.problem)}</span>`;
   const what = [g.reminder && `${T.asReminder} · ${g.reminder.when}`, g.note && (g.reminder ? T.alsoNote : `${T.asNote} · ${T.toNotebook}`), g.place && T.onlyOn(g.place)]
     .filter(Boolean)
     .join("，");
@@ -441,7 +459,9 @@ $("#form").addEventListener("submit", async (e) => {
   pre.className = "pv";
   pre.innerHTML = `<span class="spin"></span>${useAI ? T.thinking : T.saving}`;
   try {
-    const { items } = await quickSaveAll(v, useAI, S.devices, !typed, pics.splice(0));
+    const snapshot = pics.slice();
+    const { items } = await saveQuick(v, useAI, S.devices, !typed, snapshot);
+    pics.splice(0, snapshot.length);
     renderPics();
     const r = items.find((i) => i.type === "reminder");
     const n = items.find((i) => i.type === "note");
@@ -453,7 +473,7 @@ $("#form").addEventListener("submit", async (e) => {
     }, 3000);
   } catch (err) {
     pre.className = "pv bad";
-    pre.textContent = T.saveFail(errText(err));
+    pre.textContent = err instanceof ReminderInputError ? err.message : T.saveFail(errText(err));
   } finally {
     S.busy = false;
     inp.disabled = false;

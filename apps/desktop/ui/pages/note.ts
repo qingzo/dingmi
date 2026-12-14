@@ -4,7 +4,7 @@ import { scaleWithFontSize } from "../lib/look";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, errText, newNote, newReminder, type Note, type Reminder, type Settings } from "../lib/api";
+import { api, errText, newReminder, type Note, type Reminder, type Settings } from "../lib/api";
 import { lightboxFrom } from "../lib/lightbox";
 import { attView } from "../lib/official";
 import { createNoteEditor, EDIT_KEYS, fillToolbar, type NoteEditor } from "../lib/editor";
@@ -18,8 +18,10 @@ import { plain, renderMd, setAttachmentDir, setFileInfo, setFileSaveButton, setT
 setFileSaveButton(true);
 import { captureDrafts, tableClick, tableInput, tableKey, tableStates, type TableCtx } from "@shared/tables";
 import { icon, type IconName } from "@shared/icons";
-import { $, ago, copyText, debounce, esc, fireAt, isRecurring, noteCatDef, noteCatDepth, noteCatList, noteCatPath, setNoteCats, tagColor, toast } from "@shared/util";
+import { $, ago, copyText, debounce, esc, fireAt, isPaused, isRecurring, noteCatDef, noteCatDepth, noteCatList, noteCatPath, setNoteCats, tagColor, toast } from "@shared/util";
 import { T, whenShort } from "../text/notes";
+import { frozen, onConvert, onEditorFlush } from "../lib/editor-flush";
+import { NoteSession, NoteWrites } from "../lib/note-writes";
 
 scaleWithFontSize();
 
@@ -109,33 +111,55 @@ function setState(text: string, kind: "" | "bad" | "typing" = "") {
 }
 
 /** force：选了「保留我的」，不再检查别处有没有改过 */
-async function save(force = false) {
+const writes = new NoteWrites();
+const inserting = new Set<Promise<void>>();
+let session: NoteSession;
+
+function save(force = false): Promise<boolean> {
+  if (!ed || gone || (conflict && !force)) return Promise.resolve(false);
   pendingSave = false;
-  if (gone) return;
-  if (conflict && !force) return setState(T.pickFirst, "bad");
-  const title = titleEl.value;
-  const body = ed.value;
-  if (body === savedBody && title === savedTitle && tag === note.tag) return setState(T.saved);
-  try {
-    // 存之前看一眼：上次存过之后别处改过了（通知可能还没到），就先问，不直接盖上去
-    if (!force) {
-      const fresh = await api.getNote(id);
-      if (!fresh) return void onDataChanged();
-      if (fresh.body !== savedBody) return showConflict(fresh);
-    }
-    const saved = await api.saveNote({ ...note, title, body, tag });
-    note = saved;
-    savedBody = body;
-    savedTitle = title;
+  const draft = { ...note, title: titleEl.value, body: ed.value, tag };
+  if (!force && !writes.busy(session) && draft.body === savedBody && draft.title === savedTitle && tag === note.tag) {
+    writes.forget(session);
     setState(T.saved);
-    void win.setTitle(saved.title || T.winTitle);
-    $("#wtitle").textContent = saved.title;
-    drawMeta();
-  } catch (e) {
-    setState(T.saveFail(errText(e)), "bad");
+    return Promise.resolve(true);
   }
+  return writes.enqueue(session, draft, async () => {
+    try {
+      note = await session.commit(draft, api.saveNote);
+      savedBody = draft.body;
+      savedTitle = draft.title;
+      if (pendingSave && ed.value === savedBody && titleEl.value === savedTitle && tag === note.tag)
+        pendingSave = false;
+      if (!pendingSave) setState(T.saved);
+      if (!conflict) bar.hidden = true;
+      void win.setTitle(note.title || T.winTitle);
+      $("#wtitle").textContent = note.title;
+      drawMeta();
+    } catch (e) {
+      pendingSave = true;
+      const fresh = await api.getNote(id).catch(() => null);
+      if (fresh && (fresh.body !== note.body || fresh.title !== note.title || fresh.tag !== note.tag)) showConflict(fresh);
+      else failedSave(errText(e));
+      throw e;
+    }
+  });
 }
-const saveLater = debounce(() => void save(), 600);
+function failedSave(msg: string) {
+  setState(T.saveFail(msg), "bad");
+  showBar("err", "还有内容未保存", msg, `<button class="btn sm" data-b="retry">重试</button><button class="btn sm" data-b="copy">复制原文</button><button class="btn sm" data-b="discard">放弃并关闭</button>`);
+}
+const saveLater = debounce(() => { if (pendingSave && !frozen()) void save(); }, 600);
+async function flush() {
+  if (!ed) return false;
+  await Promise.all([...inserting]);
+  await writes.wait();
+  if (conflict) return false;
+  if (pendingSave && !gone && !(await save())) return false;
+  return (await writes.wait()) && !conflict && !pendingSave && savedBody === ed.value && savedTitle === titleEl.value && tag === note.tag;
+}
+onEditorFlush(flush);
+onConvert(async () => !gone && await flush() && !gone ? note : null);
 
 function touch() {
   pendingSave = true;
@@ -154,7 +178,7 @@ function drawMeta() {
     // 没有笔记分类时也放：菜单里能直接加一个
     `<button type="button" class="${cat ? "tag" : "tag nocat"}" id="m-cat" style="${cat ? tagColor(cat.color) : ""}" title="${T.catTip}" aria-haspopup="menu">${cat ? esc(noteCatPath(cat.id)) : `${icon("plus")}${T.noCat}`}</button>`,
     `<span>${esc(T.edited(ago(note.updated_at)))}</span>`,
-    linked ? `<button type="button" class="lk" id="m-rem" title="${T.linkedTip}">${icon("bell")}${esc(T.linked(`${whenShort(fireAt(linked))} ${linked.title}`))}</button>` : "",
+    linked ? `<button type="button" class="lk" id="m-rem" title="${T.linkedTip}">${icon("bell")}${esc(T.linked(`${isPaused(linked) ? "已暂停" : whenShort(fireAt(linked))} ${linked.title}`))}</button>` : "",
     `<span class="num">${T.words(n)}</span>`,
   ].join("");
 }
@@ -351,7 +375,7 @@ async function afterRemind(msg: string) {
 /** 待办后面的「设提醒」/ 提醒时间：打一句话设时间，设过的能改、能不提醒了 */
 async function remindTodo(text: string, anchor: HTMLElement) {
   const r = todoRem(text);
-  const res = await askRemind({ anchor, due: r ? fireAt(r) : undefined, canDelete: !!r });
+  const res = await askRemind({ anchor, current: r });
   if (!res) return;
   try {
     if (res === "delete" && r) {
@@ -359,9 +383,10 @@ async function remindTodo(text: string, anchor: HTMLElement) {
       return afterRemind(T.rpDeleted);
     }
     if (res === "delete") return;
-    if (pendingSave) await save();
-    await api.saveReminder(r ? { ...r, due_at: res.due, snoozed_until: null, vague: false } : newReminder({ title: text, note_uid: note.uid, todo: text, due_at: res.due }));
-    await afterRemind(T.rpSaved(whenShort(res.due)));
+    if (pendingSave && !(await save())) return;
+    const base = r ?? newReminder({ title: text, note_uid: note.uid, todo: text });
+    const saved = await api.saveReminder({ ...base, ...res.schedule, vague: !!res.item.guess });
+    await afterRemind(isPaused(saved) ? "已更新，仍然暂停" : T.rpSaved(whenShort(saved.due_at)));
   } catch (err) {
     toast(T.notDone(errText(err)));
   }
@@ -371,7 +396,7 @@ async function remindTodo(text: string, anchor: HTMLElement) {
 async function todoToggled(text: string, done: boolean) {
   const r = todoRem(text, true);
   if (!r || isRecurring(r.repeat) || r.done === done) return;
-  await save();
+  if (!(await save())) return;
   try {
     await api.reminderAction(r.id, done ? "done" : "undo");
     if (done) toast(T.rpTodoDone);
@@ -389,17 +414,19 @@ async function remindText(text: string, anchor: HTMLElement) {
   const res = await askRemind({ anchor, title, phrase: parsed ? text : "" });
   if (!res || res === "delete") return;
   try {
-    if (pendingSave) await save();
-    const same = parsed?.type === "reminder" && parsed.due === res.due;
-    await api.saveReminder(
+    if (pendingSave && !(await save())) return;
+    const saved = await api.saveReminder(
       // 待办和笔记分开（需求-1.x 第 47.1 节）：记成一条普通待办，不再关联这篇笔记
       newReminder({
         title,
-        due_at: res.due,
-        ...(same && parsed?.type === "reminder" ? { repeat: parsed.repeat, urgent: parsed.urgent, tag: parsed.tag, detail: parsed.detail } : {}),
+        ...res.schedule,
+        urgent: res.item.urgent || !!parsed?.urgent,
+        tag: res.item.tag ?? parsed?.tag ?? null,
+        detail: res.item.detail || parsed?.detail || "",
+        vague: !!res.item.guess,
       }),
     );
-    await afterRemind(T.rpSaved(whenShort(res.due)));
+    await afterRemind(T.rpSaved(whenShort(saved.due_at)));
   } catch (err) {
     toast(T.notDone(errText(err)));
   }
@@ -415,9 +442,10 @@ function showBar(kind: "warn" | "err", title: string, sub: string, btns: string)
 async function onDataChanged() {
   const [fresh] = await Promise.all([api.getNote(id).catch(() => undefined), loadReminders(), loadAtts()]);
   ed?.refresh();
-  if (fresh === undefined) return;
+  if (fresh === undefined || writes.busy(session)) return;
   if (!fresh) {
     gone = true;
+    if (pendingSave || ed.value !== savedBody || titleEl.value !== savedTitle) return failedSave(T.noteGone);
     setState("");
     showBar("err", T.noteGone, "", `<button class="btn sm" data-b="close">${T.closeWin}</button>`);
     return;
@@ -426,6 +454,7 @@ async function onDataChanged() {
   const tagUntouched = tag === note.tag;
   if (tagUntouched) tag = fresh.tag;
   note = { ...note, pinned_at: fresh.pinned_at, reminder_id: fresh.reminder_id, tag: tagUntouched ? fresh.tag : note.tag };
+  session.base = note;
   $("#t-pin").setAttribute("aria-pressed", String(!!fresh.pinned_at));
   drawMeta();
   if (fresh.body === savedBody && fresh.title === note.title) return;
@@ -433,13 +462,13 @@ async function onDataChanged() {
     // 只改了标题
     if (titleEl.value === savedTitle) {
       titleEl.value = savedTitle = fresh.title;
-      note = fresh;
+      note = session.base = fresh;
     }
     return;
   }
   if (ed.value === savedBody && titleEl.value === savedTitle) {
     // 这里没有没存的修改：直接换上
-    note = fresh;
+    note = session.base = fresh;
     savedBody = fresh.body;
     savedTitle = titleEl.value = fresh.title;
     ed.setValue(fresh.body);
@@ -462,9 +491,19 @@ bar.addEventListener("click", async (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("[data-b]")?.dataset.b;
   if (!b) return;
   if (b === "close") return void win.close();
+  if (b === "retry") return void save();
+  if (b === "copy") return void copyText(titleEl.value + "\n\n" + ed.value).then(() => toast("已复制"), () => toast("复制失败"));
+  if (b === "discard" && !writes.busy(session)) {
+    const btn = (e.target as HTMLElement).closest("button")!;
+    if (btn.textContent === "确认放弃") return void win.destroy();
+    btn.textContent = "确认放弃";
+    return;
+  }
   const fresh = conflict;
   if (!fresh) return;
   conflict = null;
+  writes.forget(session);
+  session.base = fresh;
   if (b === "theirs") {
     note = fresh;
     tag = fresh.tag;
@@ -476,7 +515,7 @@ bar.addEventListener("click", async (e) => {
   } else {
     // 保留我的：当作那边的已经看过了，存一次盖上去
     savedBody = fresh.body;
-    await save(true);
+    if (!(await save(true))) return;
   }
   bar.hidden = true;
   refresh();
@@ -662,13 +701,20 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// 关窗口前先存好（点 ✕、Ctrl + W、Alt + F4 都走这里）。还在冲突、没选用哪一版的：这里的内容另存一条冲突副本，两边都不丢
-void win.onCloseRequested(async () => {
-  if (conflict && !gone) {
-    await api.saveNote(newNote({ title: T.conflictCopy(titleEl.value || note.title), body: ed.value, tag })).catch(() => {});
-    return;
+// 在写入返回前不要销毁窗口，包括 600ms 定时器已经触发的情况。
+let closing = false;
+void win.onCloseRequested(async (event) => {
+  event.preventDefault();
+  if (closing || frozen()) return;
+  closing = true;
+  document.body.inert = true;
+  try {
+    if (!ed || await flush()) await win.destroy();
+    else if (!conflict) failedSave(gone ? T.noteGone : "请重试或复制原文后再关闭。");
+  } finally {
+    closing = false;
+    if (!frozen()) document.body.inert = false;
   }
-  if (pendingSave) await save();
 });
 
 // 记住窗口大小（最大化、全屏时不记）
@@ -690,6 +736,7 @@ void win.onResized(
     return;
   }
   note = n;
+  session = new NoteSession(n);
   tag = n.tag;
   settings = s;
   setNoteCats(s?.note_cats);
@@ -704,11 +751,15 @@ void win.onResized(
   ed = createNoteEditor($("#ed"), n.body, {
     uid: n.uid,
     onChange: touch,
-    onFiles: (files) => void insertFiles(files),
+    onFiles: (files) => {
+      const task = insertFiles(files);
+      inserting.add(task);
+      void task.finally(() => inserting.delete(task));
+    },
     onMessage: toast,
     todoReminder: (text) => {
       const r = todoRem(text);
-      return r ? whenShort(fireAt(r)) : null;
+      return r ? isPaused(r) ? "已暂停" : whenShort(fireAt(r)) : null;
     },
     onTodoRemind: (t, anchor) => void remindTodo(t.text, anchor),
     onTodoToggle: (t) => void todoToggled(t.text, t.done),

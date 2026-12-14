@@ -191,7 +191,10 @@ pub mod everything {
                 let h = unsafe { FindWindowW(c.as_ptr(), std::ptr::null()) };
                 (!h.is_null()).then_some(h)
             };
-            find(CLASS).map(|h| ("everything", h)).or_else(|| find(&format!("{CLASS}_({INSTANCE})")).map(|h| ("mine", h)))
+            find(CLASS).map(|h| ("everything", h)).or_else(|| {
+                if crate::portable::active() { return None; }
+                find(&format!("{CLASS}_({INSTANCE})")).map(|h| ("mine", h))
+            })
         }
 
         /// 问 Everything；它没回（没开好、卡住）就是 None

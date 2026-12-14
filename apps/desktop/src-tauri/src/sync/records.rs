@@ -710,6 +710,48 @@ mod tests {
     }
 
     #[test]
+    fn pause_silences_queued_devices_and_resumes_without_catchup() {
+        let (da, db_) = (temp("a"), temp("b"));
+        let a = db::open(&da).unwrap();
+        let b = db::open(&db_).unwrap();
+        let mut r = Reminder {
+            title: "上班".into(), due_at: "2026-12-11 09:00".into(),
+            repeat: Repeat { kind: "weekdays".into(), ..Default::default() },
+            urgent: true, only_on: vec!["office".into()], snoozed_until: Some("2026-12-11 09:30".into()),
+            last_done_at: Some("2026-12-10 09:00:00".into()), ..Default::default()
+        };
+        r.id = upsert_reminder(&a, &r).unwrap();
+        assert_eq!(sync(&a, &b, &db_), 1);
+        let bid = list_reminders(&b).unwrap()[0].id;
+        db::set_state(&b, bid, db::ST_SHOW).unwrap();
+        let mut r = list_reminders(&a).unwrap().remove(0);
+        r.state = db::ST_HELD;
+        r.set_paused(true, db::parse_dt("2026-12-11 09:15").unwrap()).unwrap();
+        upsert_reminder(&a, &r).unwrap();
+        assert!(db::held(&a).unwrap().is_empty());
+        assert_eq!(sync(&a, &b, &db_), 1);
+        assert!(db::queue(&b).unwrap().is_empty());
+        assert!(db::due_now(&b, "2026-12-14 10:00", "office").unwrap().is_empty());
+        assert!(db::next_reminder(&b, "2026-12-10 08:00", "office").is_none());
+        assert_eq!(db::today_summary(&b, "2026-12-10"), (1, 0));
+        let mut on_b = list_reminders(&b).unwrap().remove(0);
+        assert!(on_b.paused());
+        let mut early = on_b.clone();
+        early.set_paused(false, db::parse_dt("2026-12-14 08:00").unwrap()).unwrap();
+        assert_eq!(early.due_at, "2026-12-14 09:00");
+        on_b.set_paused(false, db::parse_dt("2026-12-14 10:00").unwrap()).unwrap();
+        upsert_reminder(&b, &on_b).unwrap();
+        assert_eq!(sync(&b, &a, &da), 1);
+        let after = list_reminders(&a).unwrap().remove(0);
+        assert_eq!(after.due_at, "2026-12-15 09:00");
+        assert_eq!(after.last_done_at, r.last_done_at);
+        assert_eq!(after.only_on, r.only_on);
+        assert!(!after.done && !after.paused());
+        assert!(db::due_now(&a, "2026-12-15 09:01", "home").unwrap().is_empty());
+        assert_eq!(db::due_now(&a, "2026-12-15 09:01", "office").unwrap().len(), 1);
+    }
+
+    #[test]
     fn monthly_several_days_sync() {
         // 每月好几天（需求-1.x 第 47.4 节）：monthdays 跟着同步，数据库里存得下
         let (da, db_) = (temp("a"), temp("b"));

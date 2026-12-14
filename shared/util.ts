@@ -107,6 +107,9 @@ export const addDays = (d: Date, n: number) => new Date(d.getFullYear(), d.getMo
 export const fireAt = (r: Reminder) => r.snoozed_until ?? r.due_at;
 /** 待办（没定时间的提醒）存的时间，和 db.rs 的 NO_DATE 一样：旧版本永远等不到它（需求-1.x 第 40 节） */
 export const NO_DATE = "9999-12-31 23:59";
+/** 暂停只用于周期。原来的 due_at 是算下一次的基准，NO_DATE 只占用推迟字段。 */
+export const isPaused = (r: { repeat: { kind?: string }; snoozed_until: string | null }) =>
+  r.snoozed_until === NO_DATE && !!r.repeat.kind && r.repeat.kind !== "none";
 export const isUndated = (r: Pick<Reminder, "due_at">) => r.due_at.startsWith("9999-");
 /** 过点了没有：待办不会过点；只有日期的，那天过完才算 */
 export function isLate(r: Reminder, now = new Date()): boolean {
@@ -117,6 +120,16 @@ export function isLate(r: Reminder, now = new Date()): boolean {
   return !!d && d < now;
 }
 export const timeOf = (s: string) => s.slice(11, 16);
+
+/** 主窗口「今天」和桌面组件共用，不重复列出笔记内的复选框和计时中的任务。 */
+export function undatedTasks(list: Reminder[]): Reminder[] {
+  return list.filter(r => !r.done && !r.deleted_at && isUndated(r) && !isRunning(r) && !(r.note_uid && r.todo))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
+/** 倒计时只显示在当前设备会响的提醒。 */
+export const ringsHere = (r: Pick<Reminder, "only_on">, me?: string) =>
+  !r.only_on.length || (!!me && r.only_on.includes(me));
 
 /** 正在做：点了「开始做」、还没完成（需求-1.x 第 45.2 节） */
 export const isRunning = (r: { started_at?: string | null; done: boolean }) => !!r.started_at && !r.done;

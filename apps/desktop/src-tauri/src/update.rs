@@ -156,13 +156,14 @@ pub fn tray_text() -> String {
     match (&s.state[..], &s.version) {
         ("ready", Some(v)) => format!("重启更新到 {v}"),
         ("downloading", Some(v)) => format!("正在下载 {v}…"),
+        ("available", Some(v)) if crate::portable::active() => format!("下载 {v} 便携包"),
         ("available", Some(v)) => format!("更新到 {v}"),
         _ => "检查更新".into(),
     }
 }
 
 /// a 比 b 新吗（按 . 分开逐段比数字）
-fn newer(a: &str, b: &str) -> bool {
+pub(crate) fn newer(a: &str, b: &str) -> bool {
     let parts = |s: &str| s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     parts(a) > parts(b)
 }
@@ -368,7 +369,7 @@ pub async fn check(app: &AppHandle, manual: bool) -> Result<(), String> {
                     s.version = Some(info.version.clone());
                     s.notes = Some(info.notes.clone());
                     s.date = Some(info.date.clone());
-                    s.size = info.size;
+                    s.size = if crate::portable::active() { 0 } else { info.size };
                     s.got = 0;
                     *LATEST.lock().unwrap() = Some(info.clone());
                 } else {
@@ -388,6 +389,10 @@ pub async fn check(app: &AppHandle, manual: bool) -> Result<(), String> {
 
 /// 点「更新」：在后台下载、核对签名，好了变成 ready。没有新版本、已经在下载时什么都不做
 pub fn download(app: &AppHandle) {
+    if crate::portable::active() {
+        let _ = crate::links::shell_open("https://github.com/qingzo/dingmi/releases");
+        return;
+    }
     let Some(info) = LATEST.lock().unwrap().clone() else { return };
     {
         let mut s = STATUS.lock().unwrap();
@@ -453,6 +458,7 @@ async fn download_inner(app: &AppHandle, info: &Info) -> Result<PathBuf, String>
 
 /// 重启更新：再核对一遍签名，记下现在的版本，启动安装包后退出（静默安装，装完会重新打开叮咪）
 pub fn install(app: &AppHandle) -> Result<(), String> {
+    if crate::portable::active() { return Err("请下载便携 ZIP，退出并备份后只替换程序。".into()); }
     let path = READY.lock().unwrap().clone().ok_or("还没有下载好的新版本")?;
     let info = LATEST.lock().unwrap().clone().ok_or("还没有下载好的新版本")?;
     let bytes = std::fs::read(&path).map_err(|_| "下载好的安装包不见了，再点一次「更新」")?;
@@ -797,7 +803,9 @@ mod tests {
         let dir = std::env::var("DINGMI_SITE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../release/site"));
-        let info = parse_info(&std::fs::read_to_string(dir.join("update.json")).unwrap()).unwrap();
+        let mut info = parse_info(&std::fs::read_to_string(dir.join("update.json")).unwrap()).unwrap();
+        // 安装包签名正确时，最低同步版本仍可能因元数据验签失败而被客户端忽略。
+        assert!(trust_meta(pubkey_line(PUBKEY_FILE), &mut info), "更新元数据验签失败，最低同步版本不会生效");
         let name = info.urls[0].rsplit('/').next().unwrap();
         let setup = std::fs::read(dir.join("download").join(name)).unwrap();
         assert_eq!(setup.len() as u64, info.size);

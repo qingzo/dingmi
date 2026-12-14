@@ -100,6 +100,7 @@
     "allow-pick-path",
     "allow-pin-note",
     "allow-pin-otp",
+    "allow-portable-exit",
     "allow-reminder-action",
     "allow-reminder-add-pic",
     "allow-reminder-to-note",

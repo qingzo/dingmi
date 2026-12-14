@@ -15,6 +15,8 @@ use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+type LogEntry = (std::time::SystemTime, String);
+static HOTKEY_LOG: OnceLock<std::sync::mpsc::SyncSender<LogEntry>> = OnceLock::new();
 static WRITE: Mutex<()> = Mutex::new(());
 /// 日志留几天
 const KEEP_DAYS: i64 = 7;
@@ -27,6 +29,12 @@ pub fn init(data_dir: &Path) {
     let _ = std::fs::create_dir_all(&dir);
     prune(&dir, chrono::Local::now().date_naive());
     let _ = DIR.set(dir);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<LogEntry>(128);
+    if HOTKEY_LOG.set(tx).is_ok() {
+        std::thread::spawn(move || {
+            for (at, msg) in rx { write_log("快捷键", &msg, at); }
+        });
+    }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log("出错", format!("程序出错了：{info}"));
@@ -48,11 +56,22 @@ fn prune(dir: &Path, today: chrono::NaiveDate) {
 
 /// 记一行日志。kind 是哪方面（启动、同步、更新、快捷键、窗口、出错），msg 里不能有用户写的内容
 pub fn log(kind: &str, msg: impl Display) {
+    let at = std::time::SystemTime::now();
+    if kind == "快捷键" {
+        // 日志线程可能正在等待慢盘，队列满时丢弃诊断记录也不能挡住快捷键。
+        if let Some(tx) = HOTKEY_LOG.get() { let _ = tx.try_send((at, msg.to_string())); }
+        return;
+    }
+    write_log(kind, &msg.to_string(), at);
+}
+
+fn write_log(kind: &str, msg: &str, at: std::time::SystemTime) {
     let Some(dir) = DIR.get() else { return };
-    let now = chrono::Local::now();
-    let line = format!("{} [{kind}] {}\n", now.format("%H:%M:%S"), hide_user(&msg.to_string()).replace('\n', " "));
+    let now = chrono::DateTime::<chrono::Local>::from(at);
+    let line = format!("{} [{kind}] {}\n", now.format("%H:%M:%S"), hide_user(msg).replace('\n', " "));
     // 出错退出时可能正拿着锁：坏了的锁照样用
     let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::portable::check().is_err() { return; }
     let path = dir.join(format!("{}.log", now.format("%Y-%m-%d")));
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG) {
         trim(&path);
@@ -113,13 +132,14 @@ pub struct Part {
 }
 
 pub fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join("dingmi-diag")
+    crate::portable::temp("diagnostics").unwrap_or_else(|| std::env::temp_dir().join("dingmi-diag"))
 }
 
 /// 写好要放进诊断包的几样，放在临时文件夹里
 pub fn prepare(app: &AppHandle) -> Result<Vec<Part>, String> {
+    crate::portable::check()?;
     let dir = temp_dir();
-    let _ = std::fs::remove_dir_all(&dir);
+    if crate::portable::check().is_ok() { let _ = std::fs::remove_dir_all(&dir); }
     std::fs::create_dir_all(dir.join("日志")).map_err(|e| format!("建不了临时文件夹：{e}"))?;
     let mut parts = Vec::new();
     let mut put = |name: &str, desc: &str, text: String| -> Result<(), String> {
@@ -153,6 +173,7 @@ pub fn prepare(app: &AppHandle) -> Result<Vec<Part>, String> {
 
 /// 打成 zip 放到桌面：叮咪诊断_2026-11-05_1430.zip。回 zip 的位置
 pub fn export(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::portable::check()?;
     let dir = temp_dir();
     if !dir.exists() {
         prepare(app)?;
@@ -183,7 +204,7 @@ pub fn export(app: &AppHandle) -> Result<PathBuf, String> {
         }
     }
     z.finish().map_err(|e| format!("没打包好：{e}"))?;
-    let _ = std::fs::remove_dir_all(&dir);
+    if crate::portable::check().is_ok() { let _ = std::fs::remove_dir_all(&dir); }
     log("诊断", "导出了诊断信息");
     Ok(to)
 }

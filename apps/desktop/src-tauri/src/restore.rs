@@ -22,6 +22,8 @@ pub struct Peek {
     pub manifest: Manifest,
     /// 开着同步，只能合并
     pub sync_on: bool,
+    /// 仅便携版显示。只把用户选中的、原本限制在单台电脑的提醒改到这份便携版。
+    pub restricted: Vec<(String, String)>,
 }
 
 /// 恢复完的结果：合进来（或改了）几条
@@ -64,6 +66,7 @@ pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
 /// 包里的附件放进 attachments/：本机已经有的（同一个编号就是同一个文件）不动。返回包里有哪些附件
 fn unpack_attachments(z: &mut ZipArchive<std::fs::File>, data_dir: &Path) -> Result<Vec<String>, String> {
     let dir = db::attachment_dir(data_dir);
+    crate::portable::check()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("建不了附件文件夹：{e}"))?;
     let prefix = format!("{ATT_DIR}/");
     let mut files = Vec::new();
@@ -88,8 +91,12 @@ fn unpack_attachments(z: &mut ZipArchive<std::fs::File>, data_dir: &Path) -> Res
             std::io::copy(&mut f.take(db::MAX_ATTACHMENT as u64 + 1), &mut out)?;
             Ok(())
         };
-        if let Err(e) = write(&mut f).and_then(|_| std::fs::rename(&part, &dst)) {
-            let _ = std::fs::remove_file(&part);
+        crate::portable::check()?;
+        if let Err(e) = write(&mut f).and_then(|_| {
+            crate::portable::check().map_err(std::io::Error::other)?;
+            std::fs::rename(&part, &dst)
+        }) {
+            if crate::portable::check().is_ok() { let _ = std::fs::remove_file(&part); }
             return Err(format!("附件放不进去：{e}"));
         }
         // 导出包可能是别人给的：解出来的附件也标上「来自网络」
@@ -103,7 +110,7 @@ struct TempDir(PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if crate::portable::check().is_ok() { let _ = std::fs::remove_dir_all(&self.0); }
     }
 }
 
@@ -116,26 +123,44 @@ pub struct Unpacked {
 /// 第一步（不用拿数据库的锁）：解开导出包。附件先放好，合并时才知道哪些原文件在这台电脑上
 pub fn unpack(path: &Path, data_dir: &Path) -> Result<Unpacked, String> {
     read_manifest(path)?;
-    let tmp = TempDir(std::env::temp_dir().join(format!("dingmi-restore-{}", uuid::Uuid::new_v4().simple())));
-    std::fs::create_dir_all(&tmp.0).map_err(|e| format!("建不了临时文件夹：{e}"))?;
     let mut z = open_zip(path)?;
+    let tmp = unpack_db(&mut z)?;
+    let files = unpack_attachments(&mut z, data_dir)?;
+    Ok(Unpacked { tmp, files })
+}
+
+fn unpack_db(z: &mut ZipArchive<std::fs::File>) -> Result<TempDir, String> {
+    crate::portable::check()?;
+    let base = crate::portable::temp("restore").unwrap_or_else(std::env::temp_dir);
+    let tmp = TempDir(base.join(format!("dingmi-restore-{}", uuid::Uuid::new_v4().simple())));
+    std::fs::create_dir_all(&tmp.0).map_err(|e| format!("建不了临时文件夹：{e}"))?;
     {
         let mut f = z.by_name(DB_PATH).map_err(|_| NOT_OURS.to_string())?;
         let mut out = std::fs::File::create(tmp.0.join("dingmi.db")).map_err(|e| format!("解不开导出包：{e}"))?;
         std::io::copy(&mut f, &mut out).map_err(|e| format!("解不开导出包：{e}"))?;
     }
-    let files = unpack_attachments(&mut z, data_dir)?;
-    Ok(Unpacked { tmp, files })
+    Ok(tmp)
+}
+
+/// 预览时只解开数据库，不把附件提前写进当前数据目录。
+pub fn restricted(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let tmp = unpack_db(&mut open_zip(path)?)?;
+    let c = Connection::open(tmp.0.join("dingmi.db")).map_err(|e| e.to_string())?;
+    db::add_new_columns(&c).map_err(|e| e.to_string())?;
+    Ok(db::list_reminders(&c).map_err(|e| e.to_string())?.into_iter()
+        .filter(|r| !r.done && r.only_on.len() == 1)
+        .map(|r| (r.uid, r.title)).collect())
 }
 
 /// 解开再合进来（测试用；界面上分两步，解包时不拿数据库的锁）
 #[cfg(test)]
 pub fn restore(c: &Connection, data_dir: &Path, path: &Path, replace: bool) -> Result<Restored, String> {
-    merge_in(c, data_dir, &unpack(path, data_dir)?, replace)
+    merge_in(c, data_dir, &unpack(path, data_dir)?, replace, &[])
 }
 
 /// 第二步：合进来。`replace` 为 true 时先备份本机再清空（开着同步时不能替换，由调用的地方把关）
-pub fn merge_in(c: &Connection, data_dir: &Path, u: &Unpacked, replace: bool) -> Result<Restored, String> {
+pub fn merge_in(c: &Connection, data_dir: &Path, u: &Unpacked, replace: bool, remap: &[String]) -> Result<Restored, String> {
+    crate::portable::check()?;
     let broken = |e: rusqlite::Error| format!("导出包里的数据坏了，恢复不了：{e}");
     let pkg = Connection::open(u.tmp.0.join("dingmi.db")).map_err(broken)?;
     db::add_new_columns(&pkg).map_err(broken)?;
@@ -181,7 +206,13 @@ pub fn merge_in(c: &Connection, data_dir: &Path, u: &Unpacked, replace: bool) ->
     }
     // 已经过点的一次性提醒恢复后不立刻弹出来（和从回收站恢复一样）
     let now = db::now_min();
+    let remap: std::collections::HashSet<_> = remap.iter().collect();
     for uid in &reminders {
+        if remap.contains(uid) {
+            let me = db::device_id(&tx).map_err(err)?;
+            tx.execute("UPDATE reminders SET only_on=json_array(?2), ver=?3, dirty=1 WHERE uid=?1 AND done=0
+                AND deleted_at IS NULL AND json_array_length(only_on)=1", params![uid,me,clock::next()]).map_err(err)?;
+        }
         tx.execute(
             "UPDATE reminders SET state=?2 WHERE uid=?1 AND state=?3 AND done=0 AND deleted_at IS NULL
                AND COALESCE(json_extract(repeat, '$.kind'), 'none') IN ('', 'none')
@@ -302,6 +333,35 @@ mod tests {
         // 没有数据库的
         let ok = serde_json::to_string(&m).unwrap();
         assert_eq!(read_manifest(&write_zip("nodb.zip", &[(MANIFEST_PATH, &ok)])).unwrap_err(), NOT_OURS);
+    }
+
+    #[test]
+    fn portable_restore_remaps_only_selected_imports_and_keeps_pause() {
+        let (dir, a) = computer_a();
+        for name in ["改到便携版", "保持原设备"] {
+            let r = Reminder {
+                title: name.into(), due_at: "2099-01-01 09:00".into(), only_on: vec!["old".into()],
+                repeat: db::Repeat { kind: "daily".into(), ..Default::default() },
+                snoozed_until: Some(db::NO_DATE.into()), ..Default::default()
+            };
+            upsert_reminder(&a, &r).unwrap();
+        }
+        let zip = dir.join("便携.zip");
+        export_to(&a, &dir, &zip);
+        let choices = restricted(&zip).unwrap();
+        assert_eq!(choices.len(), 2);
+        let id = choices.into_iter().find(|(_, name)| name == "改到便携版").unwrap().0;
+        let dest = temp("portable");
+        let b = db::open(&dest).unwrap();
+        let me = db::device_id(&b).unwrap();
+        let pkg = unpack(&zip, &dest).unwrap();
+        merge_in(&b, &dest, &pkg, false, &[id]).unwrap();
+        let rs = list_reminders(&b).unwrap();
+        let changed = rs.iter().find(|r| r.title == "改到便携版").unwrap();
+        assert!(changed.paused());
+        assert_eq!(changed.only_on, vec![me]);
+        assert_eq!(rs.iter().find(|r| r.title == "保持原设备").unwrap().only_on, vec!["old"]);
+        assert!(list_reminders(&a).unwrap().iter().filter(|r| r.paused()).all(|r| r.only_on == ["old"]));
     }
 
     #[test]

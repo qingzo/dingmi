@@ -365,9 +365,9 @@ pub fn idle_secs() -> u64 {
 /// `pressed` 在那个程序收到"复制"之后马上调用（不用复制时也会调用，只调一次）：这时候可以把自己的窗口切到前台了，
 /// 不用等到确定没选中文字（没选中时剪贴板不会变，要等到超时才知道）
 #[cfg(windows)]
-pub fn grab_selection(pressed: impl FnOnce()) -> Option<String> {
+pub fn grab_selection(current: impl Fn() -> bool, pressed: impl FnOnce()) -> Option<String> {
     let mut pressed = Some(pressed);
-    let text = grab(&mut || {
+    let text = grab(current, &mut || {
         if let Some(f) = pressed.take() {
             f()
         }
@@ -379,7 +379,7 @@ pub fn grab_selection(pressed: impl FnOnce()) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn grab(pressed: &mut dyn FnMut()) -> Option<String> {
+fn grab(current: impl Fn() -> bool, pressed: &mut dyn FnMut()) -> Option<String> {
     use std::thread::sleep;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -405,13 +405,17 @@ fn grab(pressed: &mut dyn FnMut()) -> Option<String> {
             .any(|&k| unsafe { GetAsyncKeyState(k as i32) } < 0)
     };
     let start = Instant::now();
-    while held() && start.elapsed() < Duration::from_millis(800) {
+    while held() && current() && start.elapsed() < Duration::from_millis(800) {
         sleep(Duration::from_millis(5));
     }
-    if held() {
+    if held() || !current() {
         return None;
     }
-    let saved = clip::save()?;
+    // GetClipboardData 可能要等提供数据的程序醒来。超时已弹框、用户切了窗口时，绝不补发复制键。
+    let saved = clip::save(&current)?;
+    if !current() || held() || unsafe { GetForegroundWindow() } != fg {
+        return None;
+    }
     let before = unsafe { GetClipboardSequenceNumber() };
     clip::press_copy();
     let start = Instant::now();
@@ -434,7 +438,7 @@ fn grab(pressed: &mut dyn FnMut()) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-pub fn grab_selection(pressed: impl FnOnce()) -> Option<String> {
+pub fn grab_selection(_current: impl Fn() -> bool, pressed: impl FnOnce()) -> Option<String> {
     pressed();
     None
 }
@@ -534,7 +538,7 @@ mod clip {
     }
 
     /// 把剪贴板里所有格式的内容拷一份。打不开或者太大时返回 None
-    pub fn save() -> Option<Vec<(u32, Vec<u8>)>> {
+    pub fn save(current: impl Fn() -> bool) -> Option<Vec<(u32, Vec<u8>)>> {
         if !open() {
             return None;
         }
@@ -543,6 +547,10 @@ mod clip {
         let mut f = 0;
         let mut ok = true;
         loop {
+            if !current() {
+                ok = false;
+                break;
+            }
             // SAFETY: 剪贴板已打开
             f = unsafe { EnumClipboardFormats(f) };
             if f == 0 {
@@ -667,12 +675,12 @@ mod tests {
     #[test]
     #[ignore]
     fn clipboard_roundtrip() {
-        let before = clip::save().expect("打不开剪贴板");
+        let before = clip::save(|| true).expect("打不开剪贴板");
         let text: Vec<u8> = "dingmi 测试\0".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         clip::restore(&[(13, text)]);
         assert_eq!(clip::text().as_deref(), Some("dingmi 测试"));
         clip::restore(&before);
-        assert_eq!(clip::save().unwrap(), before);
+        assert_eq!(clip::save(|| true).unwrap(), before);
     }
 
     #[test]

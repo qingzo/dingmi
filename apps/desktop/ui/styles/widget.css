@@ -2,7 +2,7 @@
    不透明（默认）：窗口是透明的，卡片自己画；四周留透明的边给阴影，上面给团子猫探头，边的大小和 win.rs 的 WIDGET_SIDE / WIDGET_PEEK / WIDGET_TOP 一样。
    毛玻璃（body.glass）：窗口就是卡片，底是 Windows 的毛玻璃（desk.rs），系统给细边框和圆角 */
 html, body.widget { background: transparent; }
-body.widget { overflow: hidden; -webkit-user-select: none; user-select: none; height: auto; }
+body.widget { overflow: hidden auto; scrollbar-width: none; -webkit-user-select: none; user-select: none; height: 100vh; }
 
 .wrap { padding: 40px 16px 28px; }
 :root[data-mascot="off"] .wrap { padding-top: 12px; }

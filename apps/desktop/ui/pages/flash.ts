@@ -8,16 +8,16 @@ import {
   type Reminder, type Settings,
 } from "../lib/api";
 import { EMPTY_STATS, emptyRows, iconHtml, kindText, markHit, rank, shortName, visible, whereText, type Hit as AppHit } from "../lib/launch";
-import { hasTime as timed, noteWhy, parseLocal, type ParsedItem, type ParsedReminder } from "../lib/parse";
+import { hasTime as timed, inputProblem, ReminderInputError, noteWhy, parseLocal, type ParsedItem, type ParsedReminder } from "../lib/parse";
 import { calc, type Calc } from "../lib/calc";
 import { webHit, type WebHit } from "../lib/webkey";
 import { spaceOpens } from "../lib/flashspace";
-import { picKey, quickSaveAll, undoSaved, type Pic, type Saved } from "../lib/quick";
+import { createQuickSaver, picKey, undoSaved, type Pic, type Saved } from "../lib/quick";
 import { highlight, snippet } from "@shared/md";
 import { icon, type IconName } from "@shared/icons";
 import { cat, head } from "@shared/mascot";
 import { fmtCode, isOtpKey, OTP_SOON_MS, otpHit, otpQuickOrder, otpRing, otpTile } from "@shared/otp";
-import { $, ago, copyText, esc, fireAt, friendlyDay, isRecurring, isUndated, NO_DATE, noteCatDef, parseDT, repeatLabel, setNoteCats, setTags, tagColor, tagDef, timeOf } from "@shared/util";
+import { $, ago, copyText, esc, fireAt, friendlyDay, isPaused, isRecurring, isUndated, NO_DATE, noteCatDef, parseDT, repeatLabel, ringsHere, setNoteCats, setTags, tagColor, tagDef, timeOf } from "@shared/util";
 import { T } from "../text/quickbox";
 import { whenPast, whenShort } from "../text/cards";
 
@@ -35,6 +35,7 @@ const msg = $("#msg");
 const body = $("#body");
 const ft = $("#ft");
 const savedEl = $("#saved");
+let saveQuick = createQuickSaver();
 const picsEl = $("#pics");
 const menu = $("#menu");
 let busy = false;
@@ -238,6 +239,7 @@ function line(i: number, ic: string, t: string, s: string, extra = "", cls = "",
 function remWhen(r: Reminder): string {
   if (r.done) return T.remDone;
   if (isUndated(r)) return T.todoWhen;
+  if (isPaused(r)) return "已暂停 · " + repeatLabel(r.repeat, r.due_at);
   if (r.allday) return friendlyDay(fireAt(r));
   if (isRecurring(r.repeat)) return `${repeatLabel(r.repeat, r.due_at)} ${timeOf(fireAt(r))}`;
   const d = parseDT(fireAt(r));
@@ -257,6 +259,8 @@ function recHtml(i: number, v: string, parsed: ParsedItem[]): string {
     const why = noteWhy(v);
     return line(i, ico("note", "notebook-pen"), esc(T.rec(v)), esc(T.note) + (why ? ` · ${esc(T.noteWhy[why])}` : ""));
   }
+  const problem = inputProblem(parsed);
+  if (problem) return line(i, ico("rem", "circle-alert"), esc(T.rec(v)), esc(problem));
   const tag = tagDef(r.tag);
   const place = r.only_on.length ? devices.find((d) => d.uid === r.only_on[0])?.name : "";
   const todo = r.due === NO_DATE;
@@ -429,7 +433,7 @@ function render() {
   } else {
     const parsed = parseLocal(v, new Date(), devices);
     // 写了时间的才算（没写时间的一句话现在也是待办，拿它认「像一句话」的话，打程序名也会当成要记下来）
-    const hasTime = parsed.some(timed);
+    const hasTime = parsed.some(timed) || !!inputProblem(parsed);
     vague = !!parsed.find(isRem)?.guess;
     const apps = rank(v, shown(), cfg, stats, MAX_APPS).map((h): Row => ({ kind: "app", h }));
     const found = v.length >= 2 ? findNotes(v, false, 3) : [];
@@ -483,7 +487,7 @@ function nextRem(): { r: Reminder; d: Date } | null {
   let best: { r: Reminder; d: Date } | null = null;
   for (const r of rems) {
     // 只有日期的、待办不弹，不算
-    if (r.done || r.deleted_at || r.allday || isUndated(r) || (r.only_on.length && !(me && r.only_on.includes(me)))) continue;
+    if (r.done || r.deleted_at || r.allday || isPaused(r) || isUndated(r) || !ringsHere(r, me)) continue;
     const d = parseDT(fireAt(r));
     if (d && d >= now && d < end && (!best || d < best.d)) best = { r, d };
   }
@@ -658,14 +662,14 @@ async function save(asNote: boolean | "todo" = false) {
   body.innerHTML = `<div class="sep"></div><div class="qempty plain"><span class="spin"></span>${esc(useAI && !asNote ? T.thinking : T.saving)}</div>`;
   ft.innerHTML = "";
   try {
-    const s = await quickSaveAll(v, useAI && !!typed, devices, asNote, pics.map((p) => p.pic));
+    const s = await saveQuick(v, useAI && !!typed, devices, asNote, pics.map((p) => p.pic));
     busy = false;
     showSaved(s, v);
   } catch (err) {
     busy = false;
     inp.disabled = false;
     render();
-    say(T.saveFail(errText(err)), "err");
+    say(err instanceof ReminderInputError ? err.message : T.saveFail(errText(err)), "err");
     inp.focus();
   }
 }
@@ -1143,6 +1147,7 @@ const oneLine = (s: string) => s.replace(/\s*\n\s*/g, " ").slice(0, 500);
 /** 清空输入框和结果 */
 function clear() {
   gen++;
+  saveQuick = createQuickSaver();
   busy = false;
   saved = null;
   clearTimeout(savedTimer);
@@ -1178,53 +1183,59 @@ function applySettings(s: Settings | null) {
   otpPaste = s?.otp_paste ?? false;
 }
 
-async function reset() {
+let openId = 0;
+async function reset(id: number) {
+  if (id < openId) return;
+  openId = id;
   const kept = draft;
   const keptPics = draftPics;
   draft = "";
   draftPics = [];
   clear();
+  const g = gen;
   if (keptPics.length) {
     pics = keptPics;
     paintPics();
   }
   stage.classList.remove("gone");
   replay(card);
-  const [s, devs, pickedText, st, rs, otpKey] = await Promise.all([
+  // 刚解锁时读库可能慢，先能打字，再刷新常用、下一条待办和验证码。
+  inp.focus();
+  const [pickedText, otpKey] = await Promise.all([
+    id ? api.takeFlashText(id).catch(() => null) : null,
+    id ? api.takeFlashOtp().catch(() => false) : false,
+  ]);
+  if (g !== gen) return;
+  // 按的是 2FA 的快捷键：输入框空着，只列 2FA（没写完的字、选中的字都不带进来）
+  otpMode = otpKey;
+  inp.placeholder = otpMode ? T.otpHint : T.placeholder;
+  // 这次按快捷键前在别的程序里选中了文字（多行合成一行，主窗口点「搜索」带来的 ? 也是）就用这次的；没有的话，上次没写完的放回去
+  const text = pickedText || kept;
+  if (!otpMode && text && !inp.value && src !== "typed") {
+    inp.value = oneLine(text);
+    picked = true;
+    src = pickedText ? "picked" : "kept";
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  }
+  render();
+  const [s, devs, st, rs] = await Promise.all([
     api.getSettings().catch(() => null),
     api.listDevices().catch(() => []),
-    api.takeFlashText().catch(() => null),
     api.launcherStats().catch(() => EMPTY_STATS),
     api.listReminders().catch(() => []),
-    api.takeFlashOtp().catch(() => false),
     loadOtps(),
   ]);
+  if (g !== gen) return;
   applySettings(s);
   devices = devs;
   stats = st;
   rems = rs;
-  // 按的是 2FA 的快捷键：输入框空着，只列 2FA（没写完的字、选中的字都不带进来）
-  otpMode = otpKey;
-  inp.placeholder = otpMode ? T.otpHint : T.placeholder;
-  if (otpMode) {
-    inp.value = "";
-    render();
-    return inp.focus();
-  }
-  // 这次按快捷键前在别的程序里选中了文字（多行合成一行，主窗口点「搜索」带来的 ? 也是）就用这次的；没有的话，上次没写完的放回去
-  const text = pickedText || kept;
-  if (text && !inp.value) {
-    inp.value = oneLine(text);
-    picked = true;
-    src = pickedText ? "picked" : "kept";
-  }
   render();
-  inp.focus();
-  inp.setSelectionRange(inp.value.length, inp.value.length);
 }
 
 /** 先清空再藏起来：下次显示时不会先闪一下上次的内容；消失不留动画。keep：没写完的字留着下次放回去（选中文字带进来、一个字没改的不留） */
 function close(keep = false) {
+  if (stage.classList.contains("gone")) return;
   draft = keep && !saved && (src === "typed" || src === "kept") && inp.value.trim() ? inp.value : "";
   // 粘了图还没记下来：图也留着（交给 draftPics，下面 clear 不会把它们清掉）
   draftPics = keep && !saved ? pics : [];
@@ -1233,7 +1244,8 @@ function close(keep = false) {
   stage.classList.add("gone");
   clear();
   renderEmpty();
-  requestAnimationFrame(() => win.hide());
+  // 隐藏窗口时动画帧可能暂停，不能等下次唤醒才执行上次的 hide。
+  void win.hide();
 }
 
 const hide = (keep = false) => {
@@ -1288,7 +1300,7 @@ $("#who").innerHTML = `<span class="cat">${head("normal", 26)}</span><span class
 inp.placeholder = T.placeholder;
 inp.setAttribute("aria-label", T.inputLabel);
 
-listen("flash-open", () => reset());
+listen<number>("flash-open", ({ payload }) => reset(payload));
 // 2FA 改了（主窗口里加的、别的电脑同步来的）：重新读，开着的时候跟着变
 listen("data-changed", () => void loadOtps().then(() => !busy && !saved && !stage.classList.contains("gone") && render()));
 // 2FA 的倒计时每秒走；有验证码过期了重新读
@@ -1298,10 +1310,11 @@ setInterval(() => {
   else render();
 }, 1000);
 // 按快捷键前在别的程序里选中的文字，复制得慢的随后才到（见 lib.rs open_flash）；已经开始打字了就不管
-listen<string>("flash-text", ({ payload }) => {
+listen<{ id: number; text: string }>("flash-text", ({ payload }) => {
+  if (payload.id !== openId || stage.classList.contains("gone") || otpMode || src === "typed") return;
   // 放回来的上次没写完的、还没动过：换成这次选中的
   if ((inp.value && src !== "kept") || busy || saved) return;
-  inp.value = oneLine(payload);
+  inp.value = oneLine(payload.text);
   picked = true;
   src = "picked";
   render();
@@ -1335,12 +1348,10 @@ listen<Settings>("settings-changed", (e) => {
 });
 
 // 窗口一般是启动时就藏着建好的（见 win.rs warm_flash），按快捷键才显示；
-// 还没建好时按了快捷键，是现建的（#open），准备好了自己显示
-(async () => {
-  items = await api.launcherList().catch(() => []);
-  await reset();
-  if (location.hash !== "#open") return;
-  await win.show();
-  await win.setFocus();
-  inp.focus();
-})();
+// 冷启动时也带上请求编号，先显示并接收输入，常用项和提醒随后填入。
+void api.launcherList().then(list => { items = list; render(); }).catch(() => {});
+const cold = /^#open-(\d+)$/.exec(location.hash);
+if (!openId) {
+  void reset(cold ? Number(cold[1]) : 0);
+  if (cold) void win.show().then(() => win.setFocus()).then(() => inp.focus());
+}

@@ -1,4 +1,4 @@
-// 改提醒的抽屉里「什么时候」那一栏一开始写的话：本地规则（parse.ts）能原样认回来，when.test.ts 核对
+// 提醒日期的简短写法。when.test.ts 核对本地规则能原样识别。
 import { timeOf, parseDT } from "@shared/util";
 
 /** 离今天几天：明天 1，昨天 -1 */
