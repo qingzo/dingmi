@@ -18,6 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/qingzo/dingmi/releases/latest"><b>Download</b></a> ·
+  <a href="#recent-updates">Recent updates</a> ·
   <a href="https://dingmi.app">Website (Chinese)</a> ·
   <a href="README.md">中文</a>
 </p>
@@ -27,6 +28,16 @@
 <p align="center">
   <img src="docs/截图/demo.gif" width="720" alt="Type a sentence with a time and the reminder pops up in the corner when it's due; type 待办 (to-do) and it goes to the to-do list; type wx to find WeChat">
 </p>
+
+## Recent updates
+
+| Version | Date | Highlights |
+| --- | --- | --- |
+| [1.0.16](https://github.com/qingzo/dingmi/releases/tag/v1.0.16) | 2026-12-14 | Pause and resume recurring reminders, preview upcoming dates, and check off undated tasks in the desktop widget. |
+| [1.0.15](https://github.com/qingzo/dingmi/releases/tag/v1.0.15) | 2026-12-04 | Attach images to tasks, edit tasks in bulk, and copy two-factor authentication codes from the quick box. |
+| [1.0.13](https://github.com/qingzo/dingmi/releases/tag/v1.0.13) | 2026-11-26 | Organize notes in nested folders and start a timer from a reminder card. |
+
+[Full changelog (Chinese)](https://dingmi.app/changelog/)
 
 ## Why Dingmi
 

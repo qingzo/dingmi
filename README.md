@@ -19,6 +19,7 @@
 <p align="center">
   <a href="https://dingmi.app"><b>官网下载</b></a> ·
   <a href="https://github.com/qingzo/dingmi/releases/latest">GitHub 下载</a> ·
+  <a href="#最近更新">最近更新</a> ·
   <a href="https://dingmi.app/docs/">使用说明</a> ·
   <a href="README.en.md">English</a>
 </p>
@@ -26,6 +27,16 @@
 <p align="center">
   <img src="docs/截图/demo.gif" width="720" alt="写一句「明天下午三点和小王开会」，到点右下角弹出提醒；写「待办 整理今年的发票」放进待办；打 wx 找到微信">
 </p>
+
+## 最近更新
+
+| 版本 | 日期 | 更新内容 |
+| --- | --- | --- |
+| [1.0.16](https://github.com/qingzo/dingmi/releases/tag/v1.0.16) | 2026-12-14 | 周期提醒可以暂停和恢复，设置时能预览下几次提醒。桌面组件能勾选没定时间的待办。 |
+| [1.0.15](https://github.com/qingzo/dingmi/releases/tag/v1.0.15) | 2026-12-04 | 待办可以附图、批量处理。快捷框能复制两步验证码（2FA）。 |
+| [1.0.13](https://github.com/qingzo/dingmi/releases/tag/v1.0.13) | 2026-11-26 | 笔记能按多级文件夹整理。在提醒卡片上点「开始做」就能计时。 |
+
+[查看完整更新日志](https://dingmi.app/changelog/)
 
 ## 为什么用叮咪
 
