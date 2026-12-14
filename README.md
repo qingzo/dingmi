@@ -32,7 +32,7 @@
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
-| [1.0.16](https://github.com/qingzo/dingmi/releases/tag/v1.0.16) | 2026-12-14 | 周期提醒可以暂停和恢复，设置时能预览下几次提醒。桌面组件能勾选没定时间的待办。 |
+| [1.0.16](https://github.com/qingzo/dingmi/releases/tag/v1.0.16) | 2026-12-14 | [免安装便携版开放本地试用](https://dingmi.app/docs/portable/)。周期提醒能暂停、恢复和预览，桌面组件能勾选没定时间的待办。 |
 | [1.0.15](https://github.com/qingzo/dingmi/releases/tag/v1.0.15) | 2026-12-04 | 待办可以附图、批量处理。快捷框能复制两步验证码（2FA）。 |
 | [1.0.13](https://github.com/qingzo/dingmi/releases/tag/v1.0.13) | 2026-11-26 | 笔记能按多级文件夹整理。在提醒卡片上点「开始做」就能计时。 |
 
@@ -106,7 +106,11 @@
 
 ## 下载
 
-从[官网](https://dingmi.app)或 [GitHub Releases](https://github.com/qingzo/dingmi/releases/latest) 下载安装包，支持 Windows 10 / 11 x64，安装到当前用户，无需管理员权限。Release 另附 Linux x86_64 和 ARM64 自建服务器程序。
+**Windows 10 / 11 x64 安装版**　从[官网](https://dingmi.app/download/)或 [GitHub Releases](https://github.com/qingzo/dingmi/releases/latest) 下载，安装到当前用户，无需管理员权限。支持同步和自动更新。Release 另附 Linux x86_64 和 ARM64 自建服务器程序。
+
+**[Windows x64 便携版 ZIP · 1.0.16 试用](https://github.com/qingzo/dingmi/releases/download/v1.0.16/dingmi_1.0.16_x64-portable-local-only.zip)**　免安装，仅限本地使用，暂不支持同步、云备份和自动安装更新。[使用说明](https://dingmi.app/docs/portable/) · [SHA-256](https://github.com/qingzo/dingmi/releases/download/v1.0.16/dingmi_1.0.16_x64-portable-local-only.zip.sha256)
+
+先从托盘退出安装版，完整解压 ZIP，运行 `dingmi-portable.exe`。保留同目录的 `portable.ini`。换电脑时先退出，再带走整个文件夹。数据没有整库加密，跨电脑往返迁移仍在验证，请先用副本试用并另存备份。
 
 **多台电脑同步时，请全部升级至 1.0.16 或更高版本。** 旧版编辑周期提醒可能清除暂停状态，收到更新提示后会暂停同步，本地数据仍可用。升级后同步自动恢复。自建用户请同时更新服务器，让手机网页也能保留暂停状态。
 

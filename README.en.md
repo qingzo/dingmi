@@ -33,7 +33,7 @@
 
 | Version | Date | Highlights |
 | --- | --- | --- |
-| [1.0.16](https://github.com/qingzo/dingmi/releases/tag/v1.0.16) | 2026-12-14 | Pause and resume recurring reminders, preview upcoming dates, and check off undated tasks in the desktop widget. |
+| [1.0.16](https://github.com/qingzo/dingmi/releases/tag/v1.0.16) | 2026-12-14 | Try the local-only portable build, pause and resume recurring reminders, preview upcoming dates, and check off undated tasks in the widget. |
 | [1.0.15](https://github.com/qingzo/dingmi/releases/tag/v1.0.15) | 2026-12-04 | Attach images to tasks, edit tasks in bulk, and copy two-factor authentication codes from the quick box. |
 | [1.0.13](https://github.com/qingzo/dingmi/releases/tag/v1.0.13) | 2026-11-26 | Organize notes in nested folders and start a timer from a reminder card. |
 
@@ -67,7 +67,11 @@
 
 ## Download
 
-Get the installer from [Releases](https://github.com/qingzo/dingmi/releases/latest) (or [dingmi.app](https://dingmi.app)). Windows 10 / 11, x64. Installs for the current user, no admin rights needed. The self-hosted sync server for Linux (x86_64 and ARM64) is in Releases too.
+**Windows 10 / 11 x64 installer** · Download from [Releases](https://github.com/qingzo/dingmi/releases/latest) or [dingmi.app](https://dingmi.app/download/). Installs for the current user without admin rights and supports sync and automatic updates. Releases also include the self-hosted server for Linux (x86_64 and ARM64).
+
+**[Portable ZIP for Windows x64 · 1.0.16 preview](https://github.com/qingzo/dingmi/releases/download/v1.0.16/dingmi_1.0.16_x64-portable-local-only.zip)** · Local use only. Sync, cloud backups and automatic installation of updates are unavailable. [Guide (Chinese)](https://dingmi.app/docs/portable/) · [SHA-256](https://github.com/qingzo/dingmi/releases/download/v1.0.16/dingmi_1.0.16_x64-portable-local-only.zip.sha256)
+
+Exit Dingmi from the system tray, extract the entire ZIP and run `dingmi-portable.exe`. Keep `portable.ini` beside it. Exit before moving the whole folder to another PC. The database isn't fully encrypted. We're still testing transfers between PCs, so try a copy of your data and keep a separate backup.
 
 **If you sync across PCs, upgrade every PC to 1.0.16 or later.** Older clients can clear a reminder's paused state when editing it. They pause sync once they receive the update notice. Local data stays available and sync resumes after the upgrade. Update your self-hosted server too for the new mobile web app.
 
