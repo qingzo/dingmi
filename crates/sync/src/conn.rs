@@ -13,7 +13,7 @@ const TAG_LEN: usize = 16;
 /// 每块业务数据的大小，加上 1 字节标记和 16 字节认证码后不超过 Noise 上限
 const CHUNK: usize = 60 * 1024;
 /// 单条业务消息的上限，防止对方发来超大消息占满内存
-const MAX_MSG: usize = 8 * 1024 * 1024;
+pub const MAX_MSG: usize = 8 * 1024 * 1024;
 
 fn builder() -> Builder<'static> {
     Builder::new(NOISE_PARAMS.parse().expect("NOISE_PARAMS 写错了"))

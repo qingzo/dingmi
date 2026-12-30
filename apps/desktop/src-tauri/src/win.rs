@@ -13,6 +13,8 @@ use tauri::{
     WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 
+mod widget_layout;
+
 /// 关掉的主窗口、快速记笔记藏着留多久，过了还没再打开就销毁
 const KEEP_HIDDEN: Duration = Duration::from_secs(600);
 
@@ -217,7 +219,6 @@ fn design_w(label: &str) -> Option<f64> {
         "morning" | "wrap" => Some(CARD_W),
         "onboard" => Some(ONBOARD_W),
         "qnote" => Some(QNOTE_W),
-        "widget" => Some(WIDGET_W + WIDGET_PAD.lock().unwrap().0 * 2.0),
         _ => None,
     }
 }
@@ -710,22 +711,23 @@ pub fn open_onboard(app: &AppHandle) {
     });
 }
 
-/// 页面量好自己的高度后调用，窗口跟着内容变高变矮。height 是网页里的像素，dpr 是网页的 devicePixelRatio（见 page_scale）
-pub fn fit(app: &AppHandle, w: &WebviewWindow, height: f64, dpr: f64) {
+/// 高度用 CSS 像素，dpr 是网页的 devicePixelRatio（见 page_scale）。只有桌面组件需要上报最低可用高度。
+pub fn fit(app: &AppHandle, w: &WebviewWindow, height: f64, dpr: f64, min_height: Option<f64>) {
     let k = page_scale(w, dpr);
+    if w.label() == "widget" {
+        if height.is_finite() && height > 0.0 {
+            let min_height = min_height.filter(|h| h.is_finite() && *h > 0.0).unwrap_or(0.0);
+            *WIDGET_HEIGHTS.lock().unwrap() = (height, min_height);
+            layout_widget(app, w, false);
+        }
+        return;
+    }
     let width = design_w(w.label()).map(|d| d * k).unwrap_or_else(|| {
         w.inner_size().ok().map(|s| s.width as f64 / w.scale_factor().unwrap_or(1.0)).unwrap_or(400.0)
     });
-    let mut height = height * k;
-    // 列表长或系统文字放大时，窗口不要比工作区还高。网页保留滚动，输入框仍可达。
-    if w.label() == "widget" {
-        if let Ok(Some(m)) = w.current_monitor() {
-            height = height.min(m.work_area().size.height as f64 / m.scale_factor());
-        }
-    }
+    let height = height * k;
     let _ = w.set_size(Size::Logical(LogicalSize::new(width, height)));
     match w.label() {
-        "widget" => widget_move(w, widget_pos(app)),
         "remind" => place_bottom_right(app, w, width, height),
         // 开场白、收尾能拖：已经显示出来的（可能被拖到别处了）只改高度，不挪回去
         "morning" | "wrap" if !w.is_visible().unwrap_or(false) => place_upper(app, w, width, height),
@@ -740,53 +742,32 @@ pub fn fit(app: &AppHandle, w: &WebviewWindow, height: f64, dpr: f64) {
 
 // ---------- 桌面组件 ----------
 
-/// 卡片的宽度（UI设计.md U8）
-const WIDGET_W: f64 = 300.0;
 /// 不透明时窗口比卡片大一圈透明的边：左右给阴影，上面给团子猫探头（关掉团子猫时只留一点给阴影）。
 /// 和 widget.css 里 .wrap 的 padding 一样；毛玻璃时窗口就是卡片，没有边
 const WIDGET_SIDE: f64 = 16.0;
 const WIDGET_PEEK: f64 = 40.0;
 const WIDGET_TOP: f64 = 12.0;
-/// 默认位置离屏幕右边、上边多远（算到窗口边上）
-const WIDGET_GAP: f64 = 24.0;
 /// 拖到哪里记在 kv 里（卡片左上角，物理像素 "x,y"）。只属于这台电脑，不放进设置，免得主窗口存设置时把它盖掉
 const WIDGET_KV: &str = "widget_pos";
-/// 现在窗口比卡片多出来的边（左、上，逻辑像素），widget_look 时定
-static WIDGET_PAD: Mutex<(f64, f64)> = Mutex::new((WIDGET_SIDE, WIDGET_PEEK));
+/// 同一次测量的（完整高度，最低可用高度）。换屏或调上限时不能沿用已截短的窗口高度。
+static WIDGET_HEIGHTS: Mutex<(f64, f64)> = Mutex::new((400.0, 0.0));
 /// 现在是不是毛玻璃
 static WIDGET_GLASS: AtomicBool = AtomicBool::new(false);
 
-/// 卡片左上角默认放在主屏幕右上角（窗口离屏幕边 WIDGET_GAP）
-fn widget_home(app: &AppHandle) -> PhysicalPosition<i32> {
-    let (x, y, ww, _, sf) = work_area(app);
-    let (side, top) = *WIDGET_PAD.lock().unwrap();
-    let k = scale_of("widget");
-    PhysicalPosition::new((x + ww - ((WIDGET_W + side) * k + WIDGET_GAP) * sf) as i32, (y + (top * k + WIDGET_GAP) * sf) as i32)
-}
-
-/// 上次放的位置（卡片左上角）；那块屏幕不在了（拔了显示器、改了分辨率）就回到右上角
-fn widget_pos(app: &AppHandle) -> PhysicalPosition<i32> {
+/// 查找手动放置的那块屏幕。拔屏后临时回主屏右上角，仍保留原来记下的坐标。
+fn saved_widget_pos(app: &AppHandle) -> Option<(Monitor, (i32, i32))> {
     let saved = {
         let st = app.state::<AppState>();
         let c = st.db.lock().unwrap();
         db::kv_get(&c, WIDGET_KV)
-    };
-    let xy = saved.and_then(|s| {
-        let (x, y) = s.split_once(',')?;
-        Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))
-    });
-    if let Some((x, y)) = xy {
-        // 卡片左上角往里一点的地方要在某块屏幕上
-        let (cx, cy) = (x + 40, y + 20);
-        let on_screen = app.available_monitors().unwrap_or_default().iter().any(|m| {
-            let (p, s) = (m.position(), m.size());
-            cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
-        });
-        if on_screen {
-            return PhysicalPosition::new(x, y);
-        }
-    }
-    widget_home(app)
+    }?;
+    let (x, y) = saved.split_once(',')?;
+    let (x, y) = (x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?);
+    let monitor = app.available_monitors().ok()?.into_iter().find(|m| {
+        let (p, s) = (m.position(), m.size());
+        x >= p.x && y >= p.y && x.abs_diff(p.x) < s.width && y.abs_diff(p.y) < s.height
+    })?;
+    Some((monitor, (x, y)))
 }
 
 /// 窗口比卡片多出来的边（左右、上）
@@ -800,35 +781,63 @@ fn widget_pad(s: &crate::settings::Settings, glass: bool) -> (f64, f64) {
     }
 }
 
-/// 把窗口摆到卡片该在的地方
-fn widget_move(w: &WebviewWindow, card: PhysicalPosition<i32>) {
-    let (side, top) = *WIDGET_PAD.lock().unwrap();
-    let sf = w.scale_factor().unwrap_or(1.0) * scale_of("widget");
-    let mut y = card.y - (top * sf).round() as i32;
-    if let (Ok(Some(m)), Ok(size)) = (w.monitor_from_point(card.x as f64, card.y as f64), w.inner_size()) {
-        let wa = m.work_area();
-        y = y.clamp(wa.position.y, wa.position.y + wa.size.height.saturating_sub(size.height) as i32);
+/// 一次按目标屏的工作区算位置和尺寸。只有用户点「好了」才写回位置，自动收窄和折叠不会改掉偏好。
+fn layout_widget(app: &AppHandle, w: &WebviewWindow, save_drag: bool) {
+    let st = app.state::<AppState>();
+    let layout = {
+        let s = st.settings.lock().unwrap();
+        let (natural_height, min_height) = *WIDGET_HEIGHTS.lock().unwrap();
+        widget_layout::Layout {
+            width: s.widget_prefs.widget_width,
+            natural_height,
+            min_height,
+            height_pct: match s.widget_prefs.widget_height.as_str() {
+                "compact" => 45,
+                "medium" => 65,
+                _ => 85,
+            },
+            pad: widget_pad(&s, WIDGET_GLASS.load(Ordering::Relaxed)),
+            zoom: scale_of("widget"),
+        }
+    };
+    let pos = w.outer_position().ok();
+    let (area, anchor) = if save_drag {
+        // 横跨两块屏幕时用窗口大部分所在的那一块，再把露到屏幕外的部分夹回来。
+        let (Some(p), Ok(Some(m))) = (pos, w.current_monitor()) else { return };
+        (area_of(&m), Some(layout.card(p.x, p.y, m.scale_factor())))
+    } else if let Some((m, card)) = saved_widget_pos(app) {
+        (area_of(&m), Some(card))
+    } else {
+        (work_area(app), None)
+    };
+    let rect = layout.fit(area, anchor);
+    if save_drag {
+        let (x, y) = layout.card(rect.x, rect.y, area.4);
+        let _ = db::kv_set(&st.db.lock().unwrap(), WIDGET_KV, &format!("{x},{y}"));
     }
-    let _ = w.set_position(PhysicalPosition::new(card.x - (side * sf).round() as i32, y));
+    // 先跨屏再按目标 DPI 设置物理尺寸，避免重复应用缩放。相同尺寸不触发网页 resize。
+    let target = PhysicalPosition::new(rect.x, rect.y);
+    if pos != Some(target) {
+        let _ = w.set_position(target);
+    }
+    let size = PhysicalSize::new(rect.width, rect.height);
+    if w.inner_size().ok() != Some(size) {
+        let _ = w.set_size(size);
+    }
 }
 
 /// 组件的底：设置里开了毛玻璃（而且是 Windows 11）就上毛玻璃，不然是网页自己画的不透明卡片。
 /// 两种样子窗口大小不一样，卡片在屏幕上的位置不变。回是不是毛玻璃
 pub fn widget_look(app: &AppHandle, w: &WebviewWindow, tint: [u8; 4]) -> bool {
-    let s = app.state::<AppState>().settings.lock().unwrap().clone();
-    let glass = s.widget_glass && crate::desk::glass(w, tint);
+    let wants_glass = app.state::<AppState>().settings.lock().unwrap().widget_glass;
+    let glass = wants_glass && crate::desk::glass(w, tint);
     // 上过毛玻璃又关掉时才去掉（一直不透明的窗口不去动它）
     if WIDGET_GLASS.swap(glass, Ordering::Relaxed) && !glass {
         crate::desk::clear(w);
     }
     // 毛玻璃时窗口就是卡片，用系统的细边框和圆角；不透明时卡片的边和阴影网页自己画
     let _ = w.set_shadow(glass);
-    let pad = widget_pad(&s, glass);
-    *WIDGET_PAD.lock().unwrap() = pad;
-    let sf = w.scale_factor().unwrap_or(1.0);
-    let h = w.inner_size().map(|s| s.height as f64 / sf).unwrap_or(400.0);
-    let _ = w.set_size(Size::Logical(LogicalSize::new((WIDGET_W + pad.0 * 2.0) * scale_of("widget"), h)));
-    widget_move(w, widget_pos(app));
+    layout_widget(app, w, false);
     glass
 }
 
@@ -881,9 +890,11 @@ pub fn open_widget(app: &AppHandle) {
     if app.get_webview_window("widget").is_some() {
         return;
     }
+    let width = app.state::<AppState>().settings.lock().unwrap().widget_prefs.widget_width;
+    *WIDGET_HEIGHTS.lock().unwrap() = (400.0, 0.0);
     let r = builder(app, "widget", "widget.html")
         .title("叮咪桌面组件")
-        .inner_size(WIDGET_W + WIDGET_SIDE * 2.0, 400.0)
+        .inner_size(width.clamp(280, 480) as f64 + WIDGET_SIDE * 2.0, 400.0)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -917,23 +928,12 @@ pub fn close_widget(app: &AppHandle) {
 
 /// 移动位置后记住卡片在哪（reset 时放回右上角，组件没开着的话下次打开时在右上角）
 pub fn widget_place(app: &AppHandle, reset: bool) {
-    let w = app.get_webview_window("widget");
     if reset {
-        {
-            let st = app.state::<AppState>();
-            let c = st.db.lock().unwrap();
-            let _ = db::kv_del(&c, WIDGET_KV);
-        }
-        if let Some(w) = w {
-            widget_move(&w, widget_home(app));
-        }
-    } else if let Some((w, p)) = w.and_then(|w| w.outer_position().ok().map(|p| (w, p))) {
-        let (side, top) = *WIDGET_PAD.lock().unwrap();
-        let sf = w.scale_factor().unwrap_or(1.0) * scale_of("widget");
-        let card = format!("{},{}", p.x + (side * sf).round() as i32, p.y + (top * sf).round() as i32);
         let st = app.state::<AppState>();
-        let c = st.db.lock().unwrap();
-        let _ = db::kv_set(&c, WIDGET_KV, &card);
+        let _ = db::kv_del(&st.db.lock().unwrap(), WIDGET_KV);
+    }
+    if let Some(w) = app.get_webview_window("widget") {
+        layout_widget(app, &w, !reset);
     }
 }
 

@@ -7,6 +7,8 @@ import { mascotOn, scaleWithFontSize } from "../lib/look";
 import { portable } from "../lib/api";
 import { onEditorFlush, withDetachedNote } from "../lib/editor-flush";
 import { NoteSession, NoteWrites } from "../lib/note-writes";
+import { noteDestination, notesInFolder } from "../lib/note-scope";
+import { trackDrawerDraft } from "../lib/drawer-draft";
 import { isPaused, undatedTasks } from "@shared/util";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
@@ -35,6 +37,9 @@ import {
   weekdayCn,
 } from "@shared/util";
 import { mountReminderTime, sentenceButton, sentencePanel } from "../lib/reminder-fields";
+import { canBatch } from "../lib/batch";
+import { openBatch } from "../lib/batch-dialog";
+import { mergeWidgetSnapshot } from "../lib/widget-prefs";
 import { armed, hideModal, hooks, M, modalOpen, S, type View } from "./main-state";
 import { loadOtp, openOtpAdd } from "./otp";
 import {
@@ -833,22 +838,39 @@ const drawer = $<HTMLFormElement>("#drawer");
 const ddim = $("#ddim");
 let drawerClose: (() => void) | null = null;
 let refreshEditor: (() => void) | undefined;
+let drawerDraft: ReturnType<typeof trackDrawerDraft> | undefined;
 // 抽屉里的点击由抽屉自己管（点过的按钮可能已经随抽屉关掉被拿走了），不再往外传
 drawer.addEventListener("click", (e) => e.stopPropagation());
 
-function showDrawer(html: string) {
-  refreshEditor = undefined;
+/** 外部导航和主窗内换抽屉都先检查。不能用 drawerClose，它可能只从「一句话填写」返回。 */
+function leaveDrawer() {
+  if (drawer.inert || drawerDraft?.changed()) {
+    say(drawer.inert ? T.saving : T.d.unsaved);
+    return false;
+  }
+  if (!drawer.hidden) hideDrawer();
+  return true;
+}
+
+function showDrawer(html: string, rid = 0) {
+  if (!leaveDrawer()) return false;
   closeMenu();
+  editingRid = rid;
+  if (rid) $$(`.it[data-rid="${rid}"]`).forEach((x) => x.classList.add("sel"));
   drawer.innerHTML = html;
   drawer.hidden = false;
   ddim.hidden = false;
   drawer.classList.remove("in");
   void drawer.offsetWidth;
   drawer.classList.add("in");
-  setTimeout(() => drawer.querySelector<HTMLElement>("#ed-title, .db:not([hidden]) input, .db:not([hidden]) textarea")?.focus(), 30);
+  const focus = drawer.querySelector<HTMLElement>("#ed-title, .db:not([hidden]) input, .db:not([hidden]) textarea");
+  setTimeout(() => focus?.focus(), 30);
+  return true;
 }
 
 function hideDrawer() {
+  drawerDraft?.release?.();
+  drawerDraft = undefined;
   refreshEditor = undefined;
   drawer.hidden = true;
   ddim.hidden = true;
@@ -959,7 +981,6 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
   const hadPics = remPics(r);
   /** 点了 × 的已有图片：存的时候去掉 */
   const dropPics: string[] = [];
-  let readingPics = Promise.resolve();
   const savePics = async (saved: Reminder) => {
     const removed = new Set(dropPics);
     for (const { pic } of dpics) {
@@ -971,10 +992,7 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
     return [...removed];
   };
   const releasePics = () => dpics.forEach((p) => p.url && URL.revokeObjectURL(p.url));
-  $$(".it.sel").forEach((x) => x.classList.remove("sel"));
-  editingRid = r.id;
-  $$(`.it[data-rid="${r.id}"]`).forEach((x) => x.classList.add("sel"));
-  showDrawer(`
+  if (!showDrawer(`
     <div class="dh"><b></b>${sentenceButton}<button type="button" class="btn sm ghost icon" data-dclose title="${T.close}" aria-label="${T.close}">${I("x")}</button></div>
     ${sentencePanel}
     <fieldset class="db" id="ed-body">
@@ -989,7 +1007,7 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
       ${note ? `<div class="fl"><span>${T.d.note}</span><button type="button" class="field linkn" data-open-note="${note.id}">${I("notebook-pen", "s16")}<span>${esc(note.title || T.blankNote)}</span></button></div>` : ""}
       <p class="fhelp err" role="alert" id="ed-err"></p>
     </fieldset>
-    <div class="df">${r.id && !o.draft ? `<button type="button" class="btn ghost danger icon" id="ed-del" title="${T.del}" aria-label="${T.del}">${I("trash-2")}</button>` : ""}${r.id && !o.draft && !r.note_uid ? `<button type="button" class="btn ghost" id="ed-tonote" title="${T.d.toNoteTip}">${I("notebook-pen")}${T.d.toNote}</button>` : ""}<span class="sp"></span><button type="button" class="btn" data-dclose>${T.cancel}</button><button type="submit" id="ed-submit" class="btn pri"></button></div>`);
+    <div class="df">${r.id && !o.draft ? `<button type="button" class="btn ghost danger icon" id="ed-del" title="${T.del}" aria-label="${T.del}">${I("trash-2")}</button>` : ""}${r.id && !o.draft && !r.note_uid ? `<button type="button" class="btn ghost" id="ed-tonote" title="${T.d.toNoteTip}">${I("notebook-pen")}${T.d.toNote}</button>` : ""}<span class="sp"></span><button type="button" class="btn" data-dclose>${T.cancel}</button><button type="submit" id="ed-submit" class="btn pri"></button></div>`, r.id)) return;
 
   const schedule = mountReminderTime(drawer, r, S.devices, !!o.draft, (item) => {
     if (item.title) {
@@ -1013,31 +1031,40 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
   }, o.guess);
   refreshEditor = schedule.refresh;
   bindSubs();
+  const readFields = () => ({
+    title: $<HTMLInputElement>("#ed-title").value,
+    detail: $<HTMLTextAreaElement>("#ed-detail").value,
+    subs: readSubs(),
+    tag: ($<HTMLElement>('#ed-tags [data-tag][aria-pressed="true"]')?.dataset.tag as Tag) ?? null,
+    urgent: $("#ed-urgent").getAttribute("aria-checked") === "true",
+    // 只有一台电脑时不显示这一栏，保持原样
+    only_on: devicesChanged ? $$("#ed-devs [data-dev]").filter((c) => c.dataset.dev && c.getAttribute("aria-pressed") === "true").map((c) => c.dataset.dev!) : onlyOn,
+  });
   // 加图片：点按钮选，或者直接粘贴截图
   const picBox = drawer.querySelector<HTMLElement>("#ed-pics");
-  const readPics = async (files: File[]) => {
+  const appendPic = (pic: Pic, file: Blob) => {
+    if (!picBox?.isConnected) return;
+    if (dpics.some((p) => p.pic.bytes.length === pic.bytes.length && picKey(p.pic.bytes) === picKey(pic.bytes))) return say(T.d.picSame);
+    const url = URL.createObjectURL(file);
+    dpics.push({ pic, url });
+    picBox.insertAdjacentHTML("beforeend", `<span class="dpic"><img src="${url}" alt=""><button type="button" data-picdel="${dpics.length - 1}" title="${T.del}" aria-label="${T.del}">${I("x")}</button></span>`);
+  };
+  // 随手记带来的图已经读好，和预填文字一起作为初值。快照只比较预览地址，不复制图片内容。
+  for (const p of o.pics?.slice(0, 8) ?? []) appendPic(p, new Blob([new Uint8Array(p.bytes)], { type: p.mime }));
+  const draft = trackDrawerDraft(() => ({
+    ...readFields(), time: schedule.snapshot(), category: drawer.querySelector<HTMLInputElement>(".catin")?.value || "",
+    pics: dpics.map(p => p.url).filter(Boolean), dropPics,
+  }), releasePics);
+  drawerDraft = draft;
+  const addPics = (files: File[]) => draft.addPics(async () => {
     for (const f of files.filter((x) => x.type.startsWith("image/")).slice(0, 8 - dpics.filter((p) => p.url).length)) {
-      const bytes = new Uint8Array(await f.arrayBuffer());
       if (!picBox?.isConnected) return;
-      // 同一张图加了两次只留一张
-      if (dpics.some((p) => p.pic.bytes.length === bytes.length && picKey(p.pic.bytes) === picKey(bytes))) {
-        say(T.d.picSame);
-        continue;
-      }
-      const url = URL.createObjectURL(f);
-      dpics.push({ pic: { bytes, mime: f.type, name: f.name || T.d.picName }, url });
-      picBox.insertAdjacentHTML("beforeend", `<span class="dpic"><img src="${url}" alt=""><button type="button" data-picdel="${dpics.length - 1}" title="${T.del}" aria-label="${T.del}">${I("x")}</button></span>`);
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      appendPic({ bytes, mime: f.type, name: f.name || T.d.picName }, f);
     }
-  };
-  const addPics = (files: File[]) => {
-    const next = readingPics.then(() => readPics(files));
-    readingPics = next;
-    return next.catch((e) => {
-      if (readingPics === next) readingPics = Promise.resolve();
-      if (picBox?.isConnected) $("#ed-err").textContent = errText(e);
-    });
-  };
-  if (o.pics?.length) void addPics(o.pics.map(p => new File([new Uint8Array(p.bytes)], p.name, { type: p.mime })));
+  }).catch((e) => {
+    if (picBox?.isConnected) $("#ed-err").textContent = errText(e);
+  });
   const picFile = drawer.querySelector<HTMLInputElement>("#ed-picfile");
   if (picFile) picFile.onchange = () => void addPics([...(picFile.files ?? [])]).then(() => (picFile.value = ""));
   if (!o.draft)
@@ -1092,7 +1119,7 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
     if (sw) return sw.setAttribute("aria-checked", String(sw.getAttribute("aria-checked") !== "true"));
     const on = el.closest<HTMLElement>("[data-open-note]");
     if (on) {
-      hideDrawer();
+      if (!leaveDrawer()) return;
       return openNote(Number(on.dataset.openNote));
     }
     if (el.closest("#ed-del")) {
@@ -1105,17 +1132,14 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
       const body = joinSubs($<HTMLTextAreaElement>("#ed-detail").value, readSubs());
       drawer.inert = true;
       try {
-        await readingPics;
+        await draft.readingPics;
         const additions = [];
         for (const { pic } of dpics) {
           if (!pic.bytes.length) continue;
           const token = await api.addReminderPic(pic.bytes, pic.mime, r.uid, pic.name, true);
           additions.push({ token, mime: pic.mime, name: pic.name });
         }
-        await reminderToNote(r, title, body, dropPics, additions, () => {
-          releasePics();
-          hideDrawer();
-        });
+        await reminderToNote(r, title, body, dropPics, additions, hideDrawer);
       } catch (ex) {
         $("#ed-err").textContent = errText(ex);
       } finally {
@@ -1130,7 +1154,8 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
     const err = $("#ed-err");
     const time = schedule.read();
     if (!time) return;
-    const title = $<HTMLInputElement>("#ed-title").value.trim();
+    const { title: rawTitle, detail, subs, ...fields } = readFields();
+    const title = rawTitle.trim();
     if (!title) {
       const field = $<HTMLInputElement>("#ed-title");
       field.setCustomValidity(T.d.needTitle);
@@ -1138,16 +1163,12 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
       field.oninput = () => field.setCustomValidity("");
       return;
     }
-    const tagEl = $$("#ed-tags [data-tag]").find((c) => c.getAttribute("aria-pressed") === "true");
     const out: Reminder = {
       ...r,
+      ...fields,
       title,
-      detail: joinSubs($<HTMLTextAreaElement>("#ed-detail").value, readSubs()),
+      detail: joinSubs(detail, subs),
       due_at: time.due_at, vague: time.vague, allday: time.allday, repeat: time.repeat,
-      tag: (tagEl?.dataset.tag as Tag) ?? null,
-      urgent: $("#ed-urgent").getAttribute("aria-checked") === "true",
-      // 只有一台电脑时不显示这一栏，保持原样
-      only_on: devicesChanged ? $$("#ed-devs [data-dev]").filter((c) => c.dataset.dev && c.getAttribute("aria-pressed") === "true").map((c) => c.dataset.dev!) : onlyOn,
     };
     if (o.draft) {
       o.draft(out, time.guess);
@@ -1156,10 +1177,9 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
     }
     try {
       drawer.inert = true;
-      await readingPics;
+      await draft.readingPics;
       const saved = await api.saveReminder(out);
       for (const f of await savePics(saved)) await api.dropReminderPic(f);
-      releasePics();
       hideDrawer();
       o.afterSave?.(saved);
       say(savedSay(saved));
@@ -1171,21 +1191,26 @@ function openEditor(r: Reminder, o: { draft?: (r: Reminder, guess: string) => vo
   };
   drawerClose = () => {
     if (drawer.inert || schedule.back()) return;
-    releasePics();
     hideDrawer();
   };
 }
 
 /** 改随手记整理出来的一条笔记（还没存） */
 function openNoteDraft(it: Extract<ParsedItem, { type: "note" }>, done: (n: Extract<ParsedItem, { type: "note" }>) => void) {
-  showDrawer(`
+  if (!showDrawer(`
     <div class="dh"><b>${T.d.noteTitle}</b><button type="button" class="btn sm ghost icon" data-dclose title="${T.close}" aria-label="${T.close}">${I("x")}</button></div>
     <div class="db">
       <label class="fl"><span>${T.d.title}</span><input class="field big" id="nd-title" value="${esc(it.title)}"></label>
       <label class="fl"><span>${T.d.body}</span><textarea class="field" id="nd-body" rows="10">${esc(it.body)}</textarea></label>
       <div class="fl"><span>${T.d.cat}</span><div class="rowf" id="nd-tags">${catChips(noteCatList().map((c) => ({ ...c, name: noteCatPath(c.id) })), it.tag)}${newCatButton("chipsel")}</div></div>
     </div>
-    <div class="df"><span class="sp"></span><button type="button" class="btn" data-dclose>${T.cancel}</button><button type="submit" class="btn pri">${T.d.done}</button></div>`);
+    <div class="df"><span class="sp"></span><button type="button" class="btn" data-dclose>${T.cancel}</button><button type="submit" class="btn pri">${T.d.done}</button></div>`)) return;
+  const readFields = () => ({
+    title: $<HTMLInputElement>("#nd-title").value,
+    body: $<HTMLTextAreaElement>("#nd-body").value,
+    tag: ($<HTMLElement>('#nd-tags [data-tag][aria-pressed="true"]')?.dataset.tag as Tag) ?? null,
+  });
+  drawerDraft = trackDrawerDraft(() => ({ ...readFields(), category: drawer.querySelector<HTMLInputElement>(".catin")?.value || "" }));
   drawer.onclick = (e) => {
     const el = e.target as HTMLElement;
     if (el.closest("[data-dclose]")) return hideDrawer();
@@ -1196,8 +1221,8 @@ function openNoteDraft(it: Extract<ParsedItem, { type: "note" }>, done: (n: Extr
   };
   drawer.onsubmit = (e) => {
     e.preventDefault();
-    const tagEl = $$("#nd-tags [data-tag]").find((c) => c.getAttribute("aria-pressed") === "true");
-    done({ ...it, title: $<HTMLInputElement>("#nd-title").value.trim() || it.title, body: $<HTMLTextAreaElement>("#nd-body").value, tag: (tagEl?.dataset.tag as Tag) ?? null });
+    const fields = readFields();
+    done({ ...it, ...fields, title: fields.title.trim() || it.title });
     hideDrawer();
   };
   drawerClose = hideDrawer;
@@ -1224,10 +1249,7 @@ function openViewer(r: Reminder) {
     ? `<div class="vs">${I("list-checks")}${T.v.subs(doneN, parts.subs.length)}</div>${parts.subs.map((s, i) => `<button type="button" class="vsub${s.done ? " on" : ""}" data-vsub="${i}"><span class="bx">${I("check")}</span><span>${esc(s.text)}</span></button>`).join("")}`
     : "";
   const picsHtml = pics.length ? `<div class="vs">${I("image")}${T.v.pics(pics.length)}</div><div class="vpics">${pics.map((f) => `<img src="${attachmentSrc(f)}" alt="" data-att="${esc(f)}">`).join("")}</div>` : "";
-  $$(".it.sel").forEach((x) => x.classList.remove("sel"));
-  editingRid = r.id;
-  $$(`.it[data-rid="${r.id}"]`).forEach((x) => x.classList.add("sel"));
-  showDrawer(`
+  if (!showDrawer(`
     <div class="dh"><b>${undated ? T.v.titleUndated : T.v.title}</b><button type="button" class="btn sm" id="vw-edit">${I("pencil")}${T.v.edit}</button><button type="button" class="btn sm ghost icon" data-dclose title="${T.close}" aria-label="${T.close}">${I("x")}</button></div>
     <div class="db view">
       <div class="vt"><button type="button" class="task${r.urgent && !r.done ? " urg" : ""}${r.done ? " on" : ""}" id="vw-chk" aria-label="${r.done ? T.undoDone : T.markDone}">${I("check")}</button><span>${esc(r.title)}</span></div>
@@ -1238,7 +1260,7 @@ function openViewer(r: Reminder) {
     </div>
     <div class="df"><button type="button" class="btn ghost danger icon" id="vw-del" title="${T.del}" aria-label="${T.del}">${I("trash-2")}</button>${r.note_uid ? "" : `<button type="button" class="btn ghost" id="vw-tonote" title="${T.d.toNoteTip}">${I("notebook-pen")}${T.d.toNote}</button>`}<span class="sp"></span>${
       r.done || isPaused(r) ? "" : `${isRunning(r) ? "" : `<button type="button" class="btn go" id="vw-start">${I("play")}${T.v.start}</button>`}<button type="button" class="btn pri" id="vw-done">${I("check")}${T.v.done}</button>`
-    }</div>`);
+    }</div>`, r.id)) return;
   drawer.onclick = async (e) => {
     const el = e.target as HTMLElement;
     if (el.closest("[data-dclose]")) return hideDrawer();
@@ -1249,13 +1271,13 @@ function openViewer(r: Reminder) {
       hideDrawer();
       return openNote(Number(on.dataset.openNote));
     }
-    if (el.closest("#vw-pause")) return void togglePause(r, true);
+    if (el.closest("#vw-pause")) return void togglePause(r, el);
     if (el.closest("#vw-edit")) return openEditor(structuredClone(r));
     const sb = el.closest<HTMLElement>("[data-vsub]");
     if (sb) {
       const subs = parts.subs.map((s, i) => (i === Number(sb.dataset.vsub) ? { ...s, done: !s.done } : s));
       const saved = await api.saveReminder({ ...r, detail: joinSubs(parts.text, subs) }).catch((err) => void say(errText(err)));
-      if (saved) openViewer(saved);
+      if (saved && sb.isConnected) openViewer(saved);
       return;
     }
     if (el.closest("#vw-chk, #vw-done")) {
@@ -1293,10 +1315,10 @@ async function startTodo(r: Reminder) {
   });
 }
 
-async function togglePause(r: Reminder, inDrawer = false) {
+async function togglePause(r: Reminder, source?: HTMLElement) {
   try {
     const saved = await api.reminderAction(r.id, isPaused(r) ? "resume" : "pause");
-    if (inDrawer) openViewer(saved);
+    if (source?.isConnected) openViewer(saved);
     say(isPaused(saved) ? "已暂停，恢复时不会补响" : "已恢复，下次提醒在 " + fullWhen(saved.due_at));
   } catch (e) {
     say(errText(e));
@@ -1330,6 +1352,8 @@ async function reminderToNote(r: Reminder, title: string, body: string, dropPics
     const n = await api.reminderToNote(r, title, body, cat, dropPics, additions);
     onConverted?.();
     say(T.toNoteDone, () => api.undoConvert(true, r.id, n.id));
+    // 转换命令可能先于 data-changed 的列表读取返回。
+    if (!S.notes.some(x => x.id === n.id)) S.notes.unshift(n);
     openNote(n.id);
   } catch (err) {
     say(errText(err));
@@ -1794,6 +1818,7 @@ function renderReminders() {
   $$("#rmode [data-rmode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.rmode === S.rMode)));
   $("#new-rem [data-t]").textContent = S.rMode === "cycle" ? T.ui.newCycle : T.ui.newRem;
   const t = S.rTag ? tagList().find((x) => x.id === S.rTag) : null;
+  $("#batch-open").hidden = S.rMode !== "cycle" || !t || !canBatch(t.id);
   $("#rem-tag").innerHTML = t ? `<button class="tag" style="${tagColor(t.color)}" title="${T.allCats}">${esc(t.name)}${I("x")}</button>` : "";
   $("#rem-sub").textContent = todo.length ? T.remLeft(todo.length) : "";
 
@@ -1864,6 +1889,10 @@ $("#rem-groups").addEventListener("click", (e) => {
   renderReminders();
 });
 
+$("#batch-open").onclick = () => {
+  const tag = tagList().find(t => t.id === S.rTag);
+  if (S.rMode === "cycle" && tag && canBatch(tag.id)) openBatch(tag, say);
+};
 $("#rmode").addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("[data-rmode]");
   if (!b) return;
@@ -1896,9 +1925,7 @@ $(".sbar").addEventListener("click", (e) => {
 
 function filteredNotes() {
   const q = S.q.trim().toLowerCase();
-  // 选了文件夹：连下面几层一起（需求-1.x 第 45.3 节）
-  const inFolder = S.nCat === "all" || S.nCat === "none" ? [] : noteCatAll(S.nCat);
-  const inCat = S.nCat === "all" ? S.notes : S.notes.filter((n) => (S.nCat === "none" ? !noteCatDef(n.tag) : !!n.tag && inFolder.includes(n.tag)));
+  const inCat = notesInFolder(S.notes, S.nCat);
   return q ? inCat.filter((n) => n.title.toLowerCase().includes(q) || n.body.toLowerCase().includes(q)) : inCat;
 }
 
@@ -1961,10 +1988,7 @@ let nfEdit: { mode: "new"; parent: string | null } | { mode: "ren"; id: string }
 let nfDrawing = false;
 
 /** 文件夹里（连下面几层）有几篇 */
-const nfCount = (id: string) => {
-  const all = noteCatAll(id);
-  return S.notes.filter((n) => !!n.tag && all.includes(n.tag)).length;
-};
+const nfCount = (id: string) => notesInFolder(S.notes, id).length;
 
 function renderFolders() {
   const box = $("#side-folders");
@@ -2017,15 +2041,22 @@ function pickFolder(id: string) {
 
 /** 笔记分类改了：存进设置（几台电脑共用），各处跟着刷新 */
 async function saveNoteCats(list: TagDef[]) {
-  if (!S.settings) return;
-  S.settings.note_cats = list;
-  setNoteCats(list);
+  if (!S.settings) return false;
+  const previous = S.settings;
   try {
-    await api.saveSettings(S.settings);
+    await api.saveSettings({ ...previous, note_cats: list });
   } catch (err) {
     say(errText(err));
+    renderFolders();
+    return false;
+  }
+  // 保存过程中若已收到更新的 settings-changed，保留事件带来的最新值。
+  if (S.settings === previous) {
+    S.settings.note_cats = list;
+    setNoteCats(list);
   }
   renderAll();
+  return true;
 }
 
 /** 新建、改名写完了：同一层不能重名 */
@@ -2211,8 +2242,8 @@ $("#side-folders").addEventListener("drop", async (e) => {
   const height = (id: string): number => 1 + Math.max(0, ...noteCatKids(id).map((k) => height(k.id)));
   if (to && noteCatDepth(to) + 1 + height(f.id) > MAX_NOTE_DEPTH) return say(T.nfTooDeep);
   if (to) nfClosed.delete(to);
-  await saveNoteCats(noteCatList().map((x) => (x.id === f.id ? { ...x, parent: to ?? undefined } : x)));
-  say(T.nfFolderMoved(f.name, to ? noteCatPath(to) : ""));
+  const saved = await saveNoteCats(noteCatList().map((x) => (x.id === f.id ? { ...x, parent: to ?? undefined } : x)));
+  if (saved) say(T.nfFolderMoved(f.name, to ? noteCatPath(to) : ""));
 });
 
 /** 主窗口里的「新笔记」「记一条笔记」：在笔记本里直接写（快速记笔记小窗口留给快捷键和托盘）。
@@ -2267,7 +2298,7 @@ function renderNotes() {
   const q = S.q.trim();
   const ql = q.toLowerCase();
   const list = filteredNotes();
-  $("#nb-count").textContent = q ? T.found(list.length) : S.notes.length ? T.notesN(S.notes.length) : "";
+  $("#nb-count").textContent = q ? T.found(list.length) : S.notes.length ? T.notesN(list.length) : "";
   // 搜的时候要看正文里搜到的那段，照旧完整显示
   $("#nb-items").classList.toggle("titles", nbTitles && !q);
   if (!freshNote && !(S.editing && edNote?.id === S.noteId) && list.length && !list.some((n) => n.id === S.noteId)) S.noteId = list[0].id;
@@ -2560,9 +2591,15 @@ $("#nb-doc").addEventListener("keydown", (e) => {
   }
 });
 
-/** find：从搜索点进来的，正文里标出这几个字、滚到第一处（这时用「只看」的样子打开，正在改这篇也先存好换过来） */
-function openNote(id: number, find = "") {
+/** 来自快捷框、组件等明确目标的跳转，不沿用笔记本上次的搜索条件或多选。 */
+function openNoteLocation(tag: string | null, id = 0, find = "") {
   if (S.editing) finishEdit();
+  clearPicks();
+  const { folder, parents } = noteDestination(tag);
+  S.nCat = id ? folder : tag ?? "all";
+  const before = nfClosed.size;
+  for (const parent of parents) nfClosed.delete(parent);
+  if (nfClosed.size !== before) saveClosed();
   if (id !== S.noteId || find.trim()) editNoteId = null;
   jump = find.trim() ? { id, q: find.trim(), done: false } : null;
   S.noteId = id;
@@ -2570,6 +2607,33 @@ function openNote(id: number, find = "") {
   S.q = "";
   $<HTMLInputElement>("#nb-search").value = "";
   go("notes");
+  document.querySelector<HTMLElement>("#side-folders .nfr.on")?.scrollIntoView({ block: "nearest" });
+  if (id) document.querySelector<HTMLElement>("#nb-items .nbi.on")?.scrollIntoView({ block: "nearest" });
+  else $("#nb-items").scrollTop = 0;
+}
+
+/** find 只在正文中定位，不把笔记本列表重新筛掉。 */
+function openNote(id: number, find = "") {
+  const target = S.notes.find(n => n.id === id);
+  if (!target) return say(TN.openMissing);
+  openNoteLocation(target.tag, id, find);
+}
+
+// 快速笔记刚保存就转到主窗口时，列表可能还没读完。迟到的请求不能盖掉下一次导航或编辑。
+let noteRequest = 0;
+async function openExternalNote(id: number, find = "") {
+  const request = ++noteRequest;
+  if (!S.notes.some(n => n.id === id)) {
+    try {
+      const note = await api.getNote(id);
+      if (request !== noteRequest || !drawer.hidden) return;
+      if (!S.notes.some(n => n.id === id) && note?.id === id && !note.deleted_at) S.notes.unshift(note);
+    } catch (e) {
+      if (request === noteRequest) say(errText(e));
+      return;
+    }
+  }
+  openNote(id, find);
 }
 
 $("#nb-search").addEventListener("input", (e) => {
@@ -3337,6 +3401,7 @@ function paintHits() {
 function openHit(h: Hit | undefined) {
   if (!h) return;
   closeSearch();
+  if (!leaveDrawer()) return;
   if (h.kind === "note") openNote(h.n.id, palIn.value);
   else {
     go("reminders");
@@ -3523,6 +3588,7 @@ $("#tsync").onclick = () => openSettings(portable ? "data" : "sync");
 // ---------- 导航 ----------
 
 function go(view: View) {
+  noteRequest++;
   if (S.view === "notes" && view !== "notes") {
     if (S.editing) finishEdit();
     // 点了「新笔记」又走开、什么都没写的：不留着
@@ -3551,15 +3617,16 @@ hooks.say = (msg) => say(msg);
 
 /** 从别的窗口跳过来：打开某条笔记、某条提醒，或者某一页 */
 function applyNav(nav: Nav) {
+  if (!leaveDrawer()) return;
   const r = nav.reminderId ? S.reminders.find((x) => x.id === nav.reminderId) : null;
   if (r) {
     go("reminders");
     // 先看详情（需求-1.x 第 47.2 节），卡片上点小图、组件上点一条都到这里
     openViewer(r);
-  } else if (nav.noteId) openNote(nav.noteId, nav.find ?? "");
+  } else if (nav.noteId) void openExternalNote(nav.noteId, nav.find ?? "");
   else {
     // 桌面组件里点「还有 N 条」：笔记本按分类筛好；点「组件设置」：直接到那一页
-    if (nav.view === "notes" && nav.sub) S.nCat = nav.sub;
+    if (nav.view === "notes" && nav.sub) return openNoteLocation(nav.sub);
     if (nav.view === "settings") return openSettings(nav.sub, nav.row);
     if (nav.view === "todos") return showUndated();
     go((["today", "reminders", "notes", "otp", "settings", "trash"].includes(nav.view) ? nav.view : "today") as View);
@@ -3572,6 +3639,8 @@ function applyNav(nav: Nav) {
 document.addEventListener(
   "keydown",
   async (e) => {
+    // 原生模态框处理 Esc、Tab 等按键，不能同时触发背后的搜索或导航。
+    if (document.querySelector("dialog.batch[open]")) return;
     if (await recordKey(e)) return;
     const inEditor = !!(e.target as HTMLElement).closest?.(".cm-editor, .tg-wrap");
     if (e.key === "Escape") {
@@ -3660,7 +3729,7 @@ $("#modal").addEventListener("mousedown", (e) => {
   listen<Settings>("settings-changed", (e) => {
     // 在桌面组件上点了「关掉」：设置页上的开关跟着变
     const widgetFlip = S.settings?.widget !== e.payload.widget;
-    S.settings = e.payload;
+    S.settings = mergeWidgetSnapshot(e.payload, S.settings);
     setTags(e.payload.tags);
     setNoteCats(e.payload.note_cats);
     renderAll();

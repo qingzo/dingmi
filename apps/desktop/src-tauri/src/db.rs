@@ -393,6 +393,23 @@ pub fn list_reminders(c: &Connection) -> rusqlite::Result<Vec<Reminder>> {
     query_reminders(c, "WHERE deleted_at IS NULL ORDER BY COALESCE(snoozed_until, due_at)", [])
 }
 
+/// 批量操作的预览和复核都按实际分类取，显示内容和版本来自同一行。
+pub(crate) fn versioned_cycles(c: &Connection, tag: &str) -> rusqlite::Result<Vec<(Reminder, String)>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {R_COLS},ver FROM reminders WHERE tag=?1 AND deleted_at IS NULL AND purged=0 AND done=0
+         ORDER BY COALESCE(snoozed_until, due_at),id"
+    ))?;
+    let rows = st.query_map([tag], |row| Ok((row_reminder(row)?, row.get("ver")?)))?;
+    let mut cycles = Vec::new();
+    for row in rows {
+        let (r, ver) = row?;
+        if r.repeat.is_recurring() && !is_undated(&r.due_at) {
+            cycles.push((r, ver));
+        }
+    }
+    Ok(cycles)
+}
+
 pub fn get_reminder(c: &Connection, id: i64) -> rusqlite::Result<Option<Reminder>> {
     c.query_row(
         &format!("SELECT {R_COLS} FROM reminders WHERE id=?1 AND deleted_at IS NULL"),
@@ -575,12 +592,10 @@ pub fn purge_reminder(c: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 分类删掉了：用到它的提醒和笔记都改成没有分类（记一笔，同步给别的电脑）
-/// 删掉一个分类：`notes` 为 false 时清提醒上的（提醒分类），为 true 时清笔记上的（笔记分类）
-pub fn clear_tag(c: &Connection, tag: &str, notes: bool) -> rusqlite::Result<usize> {
-    let table = if notes { "notes" } else { "reminders" };
+/// 只能和删除待办分类一起提交。回收站里的待办恢复后也不应带有已删除的分类。
+pub fn clear_reminder_tag(c: &rusqlite::Transaction<'_>, tag: &str) -> rusqlite::Result<usize> {
     c.execute(
-        &format!("UPDATE {table} SET tag=NULL, ver=?2, dirty=1 WHERE tag=?1 AND purged=0"),
+        "UPDATE reminders SET tag=NULL, ver=?2, dirty=1 WHERE tag=?1 AND purged=0",
         params![tag, clock::next()],
     )
 }
@@ -1275,6 +1290,8 @@ pub fn mark_all_dirty(c: &Connection) -> rusqlite::Result<()> {
 
 /// 用服务器上的数据替换本机：清空所有同步的内容（调用前先备份）。只属于本机的设置、配对信息不动
 pub fn wipe_synced(c: &Connection) -> rusqlite::Result<()> {
+    // 换库后即使再收到同一版本，也不能沿用以前批量暂停的预选。
+    crate::batch::clear_hints(c)?;
     c.execute_batch(
         "DELETE FROM reminders; DELETE FROM notes; DELETE FROM attachments; DELETE FROM inbox;
          DELETE FROM devices; DELETE FROM shared; DELETE FROM otps;",

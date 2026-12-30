@@ -8,6 +8,7 @@ use crate::db::{self, Note, Repeat};
 use crate::settings;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -170,22 +171,24 @@ fn opt_bool(r: &Row, i: usize) -> rusqlite::Result<bool> {
     Ok(r.get::<_, i64>(i)? != 0)
 }
 
-fn rows<T>(c: &Connection, sql: &str, limit: usize, f: impl Fn(&Row) -> rusqlite::Result<T>) -> rusqlite::Result<Vec<T>> {
-    let mut st = c.prepare(sql)?;
-    let out = st.query_map([limit as i64], f)?.collect();
-    out
-}
-
 /// 最多 `limit` 条本机改过、还没上传的记录
 pub fn dirty(c: &Connection, limit: usize) -> rusqlite::Result<Vec<Dirty>> {
-    collect(c, "dirty=1", "", limit)
+    collect(c, "dirty=1", "", limit, None)
 }
 
-/// 同上，但不要还得传原文件的附件（叮咪同步的空间满了：附件先留在这台电脑上，文字照常传；
-/// 彻底删除的附件记录照样要，删掉它能腾出地方）
-/// （不传原文件、只在一台设备上的附件记录也照样要，它用不着传文件）
-pub fn dirty_without_files(c: &Connection, limit: usize) -> rusqlite::Result<Vec<Dirty>> {
-    collect(c, "dirty=1", " AND (COALESCE(purged,0)=1 OR only_on IS NOT NULL)", limit)
+/// 只在这一轮跳过读不到或超过单条大小限制的记录。先排除再 LIMIT，避免前一批失败挡住后面的记录。
+pub fn dirty_excluding(c: &Connection, limit: usize, files: bool, skipped: &HashSet<String>) -> rusqlite::Result<Vec<Dirty>> {
+    let att = if files { "" } else { " AND (COALESCE(purged,0)=1 OR only_on IS NOT NULL)" };
+    if skipped.is_empty() {
+        return collect(c, "dirty=1", att, limit, None);
+    }
+    let excluded = serde_json::to_string(skipped).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    collect(c, "dirty=1 AND uid NOT IN (SELECT value FROM json_each(?2))", att, limit, Some(&excluded))
+}
+
+/// 本机原件暂时不可读时需要重试。远端记录尚未下载时没有本机原件可传。
+pub fn has_local_file(c: &Connection, uid: &str) -> rusqlite::Result<bool> {
+    c.query_row("SELECT local_ok FROM attachments WHERE uid=?1", [uid], |r| r.get(0))
 }
 
 /// 还没传上去的附件有几个（空间满了时「先只在这台电脑上」的那些；超过套餐大小、本来就不传的不算）
@@ -244,11 +247,20 @@ pub fn unmark_fitting(c: &Connection, limits: &Limits) -> rusqlite::Result<usize
 
 /// 本机的全部记录（网盘文件夹同步写快照时用）
 pub fn all(c: &Connection) -> rusqlite::Result<Vec<Dirty>> {
-    collect(c, "1=1", "", i64::MAX as usize)
+    collect(c, "1=1", "", i64::MAX as usize, None)
 }
 
 /// 按 `filter` 取最多 `limit` 条记录，几张表加起来；`att` 是附件表另外加的条件
-fn collect(c: &Connection, filter: &str, att: &str, limit: usize) -> rusqlite::Result<Vec<Dirty>> {
+fn collect(c: &Connection, filter: &str, att: &str, limit: usize, excluded: Option<&str>) -> rusqlite::Result<Vec<Dirty>> {
+    let rows = |c: &Connection, sql: &str, limit: usize, f: fn(&Row) -> rusqlite::Result<Dirty>| -> rusqlite::Result<Vec<Dirty>> {
+        if limit == 0 { return Ok(Vec::new()); }
+        let mut st = c.prepare(sql)?;
+        let mapped = match excluded {
+            Some(skip) => st.query_map(params![limit as i64, skip], f)?,
+            None => st.query_map([limit as i64], f)?,
+        };
+        mapped.collect()
+    };
     let mut out = rows(
         c,
         &format!("SELECT uid,title,detail,tag,urgent,due_at,repeat,snoozed_until,done,snooze_count,last_done_at,completed_at,

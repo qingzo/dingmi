@@ -235,6 +235,8 @@ export function mountReminderTime(
   render();
   return {
     refresh,
+    // 导航检查只看编辑值，不能用 read() 填入一句话、触发校验或按当前时间推算下次提醒。
+    snapshot: () => ({ fields, guess, words: panel.hidden ? "" : words.value }),
     back() {
       if (panel.hidden) return false;
       showWords(false);

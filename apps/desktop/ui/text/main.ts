@@ -28,6 +28,7 @@ export const T = {
     settings: "设置",
     newRem: "新建待办",
     newCycle: "新建周期提醒",
+    batch: "批量暂停 / 恢复",
     capLabel: "随手记",
     capPh: "随手记一句：写上时间就到点叫你，别的放进待办；「笔记」开头的存进笔记本",
     rmTodo: "还没做的",
@@ -220,6 +221,28 @@ export const T = {
   noDone: "还没有做完的待办",
   noDoneSub: "做完一件，点前面的圆圈",
 
+  batch: {
+    title: (name: string) => `「${name}」的周期提醒`,
+    loading: "正在读取提醒…",
+    pause: "暂停",
+    resume: "恢复",
+    paused: "已暂停，保持原样",
+    running: "计时中，请先结束计时",
+    empty: "这个分类里还没有周期提醒",
+    noPaused: "这个分类里没有已暂停的周期提醒",
+    noNext: "找不到下次时间，请先检查重复规则",
+    next: (when: string) => `下次 · ${when}`,
+    suggested: "本机批量暂停",
+    others: "其他暂停的提醒 · 需要时逐条勾选",
+    pauseHint: "只暂停选中的提醒，保留原来的周期。紧急提醒请手动勾选。",
+    resumeHint: "只预选本机批量暂停后没改过的提醒。按原来的周期继续，错过的不会补响。",
+    action: (pause: boolean, n: number) => `${pause ? "暂停" : "恢复"}${n ? ` ${n} 条` : "所选"}`,
+    done: (pause: boolean, n: number) => `已${pause ? "暂停" : "恢复"} ${n} 条周期提醒`,
+    refresh: "重新查看",
+    recheck: "清单已更新，请核对勾选的提醒和时间后再确认。",
+    changed: "分类已变化，请重新选一个分类",
+  },
+
   // 改提醒的抽屉
   /** 点一行先看详情（需求-1.x 第 47.2 节） */
   v: {
@@ -303,6 +326,7 @@ export const T = {
     save: "保存",
     done: "改好了",
     needTitle: "先写上要做什么",
+    unsaved: "还有改动没保存，请先保存或取消",
   },
 
   // 笔记本

@@ -13,7 +13,8 @@ describe("窗口的权限", () => {
   it("小窗口拿不到敏感命令", () => {
     const use = usage() as Record<string, string[]>;
     const sensitive = [
-      "export_all", "restore_apply", "restore_peek", "reveal_path", "save_settings", "sync_pair", "sync_unlock", "sync_change_password",
+      "export_all", "restore_apply", "restore_peek", "reveal_path", "save_settings", "save_widget_prefs", "batch_apply", "batch_preview",
+      "delete_reminder_tag", "sync_pair", "sync_unlock", "sync_change_password",
       "sync_new_recovery", "phone_add", "pc_revoke", "official_recover", "diag_export", "backup_start", "sync_folder_start", "launcher_resolve",
     ];
     for (const win of ["flash", "qnote", "remind", "morning", "wrap", "widget", "note-*"]) {

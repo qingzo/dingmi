@@ -2,6 +2,7 @@
 
 export const T = {
   more: "更多",
+  lists: "提醒、待办、笔记和常用",
   // 正在做（需求-1.x 第 45.2 节）
   running: (start: string) => `正在做 · ${start} 开始`,
   runDone: "完成",
@@ -43,6 +44,7 @@ export const T = {
   noToread: (cat: string) => `没有${cat}的笔记`,
   blankNote: "空白笔记",
   done: "完成",
+  completed: "已完成",
   undo: "取消完成",
 
   // 输入框

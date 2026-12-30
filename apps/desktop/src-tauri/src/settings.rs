@@ -4,6 +4,71 @@ use crate::db;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+/// 只保存在本机。展开成独立字段，旧库缺少时保持 1.0.16 的显示方式。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct WidgetPrefs {
+    pub widget_today_limit: u32,
+    pub widget_undated_limit: u32,
+    pub widget_toread_limit: u32,
+    pub widget_width: u32,
+    pub widget_height: String,
+    pub widget_font_size: String,
+    pub widget_font: String,
+}
+
+/// 主窗口只提交用户刚改的字段。未提到的偏好沿用已提交值。
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WidgetPatch {
+    widget_today_limit: Option<u32>,
+    widget_undated_limit: Option<u32>,
+    widget_toread_limit: Option<u32>,
+    widget_width: Option<u32>,
+    widget_height: Option<String>,
+    widget_font_size: Option<String>,
+    widget_font: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct WidgetSnapshot {
+    #[serde(flatten)]
+    prefs: WidgetPrefs,
+    widget_revision: u64,
+}
+
+impl Default for WidgetPrefs {
+    fn default() -> Self {
+        Self {
+            widget_today_limit: 6,
+            widget_undated_limit: 3,
+            widget_toread_limit: 3,
+            widget_width: 300,
+            widget_height: "auto".into(),
+            widget_font_size: "m".into(),
+            widget_font: "app".into(),
+        }
+    }
+}
+
+impl WidgetPrefs {
+    pub fn normalize(&mut self) {
+        self.widget_today_limit = self.widget_today_limit.clamp(1, 20);
+        self.widget_undated_limit = self.widget_undated_limit.clamp(1, 20);
+        self.widget_toread_limit = self.widget_toread_limit.clamp(1, 20);
+        self.widget_width = (self.widget_width.clamp(280, 480) + 10) / 20 * 20;
+        if !matches!(self.widget_height.as_str(), "auto" | "medium" | "compact") {
+            self.widget_height = "auto".into();
+        }
+        if !matches!(self.widget_font_size.as_str(), "s" | "m" | "l" | "xl") {
+            self.widget_font_size = "m".into();
+        }
+        if !matches!(self.widget_font.as_str(), "app" | "system") {
+            self.widget_font = "app".into();
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -58,7 +123,11 @@ pub struct Settings {
     pub auto_update: bool,
     /// 桌面组件（只属于这台电脑）
     pub widget: bool,
-    /// 桌面组件里不显示的几块：next 下一条 / today 今天 / toread 待看 / pins 常用 / input 输入框
+    #[serde(flatten)]
+    pub widget_prefs: WidgetPrefs,
+    /// 本机显示偏好的写入序号，让窗口辨认晚到的旧设置通知。不同步。
+    pub widget_revision: u64,
+    /// 桌面组件里不显示的几块：next 下一条 / today 今天 / undated 没定时间 / toread 待看 / pins 常用 / input 输入框
     pub widget_hide: Vec<String>,
     /// 桌面组件用毛玻璃的底（只属于这台电脑）；默认不透明，壁纸再花字也清楚（UI设计.md U1）
     pub widget_glass: bool,
@@ -206,6 +275,8 @@ impl Default for Settings {
             note_cats_ready: false,
             auto_update: true,
             widget: false,
+            widget_prefs: WidgetPrefs::default(),
+            widget_revision: 0,
             widget_hide: Vec::new(),
             widget_glass: false,
             widget_glass_level: 50,
@@ -331,7 +402,66 @@ impl Settings {
 }
 
 pub fn load(c: &Connection) -> Option<Settings> {
-    db::kv_get(c, "settings").and_then(|t| serde_json::from_str(&t).ok())
+    let mut s: Settings = serde_json::from_str(&db::kv_get(c, "settings")?).ok()?;
+    s.widget_prefs.normalize();
+    Some(s)
+}
+
+/// 持有数据库和内存设置两把锁时调用。同步可能已经提交新分类，仍在下载附件，
+/// 此时必须保留库中的共用字段，也要让 reload_settings 稍后能发现与内存的差异。
+pub fn save_widget_patch(c: &Connection, current: &mut Settings, patch: WidgetPatch) -> rusqlite::Result<WidgetSnapshot> {
+    let mut stored = load(c).unwrap_or_else(|| current.clone());
+    let p = &mut stored.widget_prefs;
+    let previous = p.clone();
+    if let Some(n) = patch.widget_today_limit { p.widget_today_limit = n; }
+    if let Some(n) = patch.widget_undated_limit { p.widget_undated_limit = n; }
+    if let Some(n) = patch.widget_toread_limit { p.widget_toread_limit = n; }
+    if let Some(n) = patch.widget_width { p.widget_width = n; }
+    if let Some(v) = patch.widget_height { p.widget_height = v; }
+    if let Some(v) = patch.widget_font_size { p.widget_font_size = v; }
+    if let Some(v) = patch.widget_font { p.widget_font = v; }
+    p.normalize();
+    if *p != previous {
+        stored.widget_revision = stored.widget_revision.max(current.widget_revision).saturating_add(1);
+        save_local(c, &stored)?;
+    }
+    current.widget_prefs = stored.widget_prefs.clone();
+    current.widget_revision = stored.widget_revision;
+    Ok(WidgetSnapshot { prefs: stored.widget_prefs, widget_revision: stored.widget_revision })
+}
+
+/// 显隐等本机设置使用整份表单，提交期间可能收到其它设备的分类更新。
+/// 对未改动的共用设置保留库中最新值，同时发生编辑时要求先核对。
+pub fn prepare_form(c: &Connection, current: &Settings, form: &mut Settings) -> Result<(), String> {
+    form.launcher.dirs = current.launcher.dirs.clone();
+    form.widget_prefs = current.widget_prefs.clone();
+    form.widget_revision = current.widget_revision;
+    if let Some(stored) = load(c) {
+        let remote = stored.shared();
+        let before = current.shared();
+        if remote != before {
+            let edit = form.shared();
+            if edit != before && edit != remote {
+                return Err("其他设备刚修改了共用设置，请核对后重新保存".into());
+            }
+            form.merge_shared(&remote);
+        }
+    }
+    Ok(())
+}
+
+/// 只修改用户确认的待办分类，保留同步已落库的其他设置。提交失败时不更新内存。
+pub fn delete_reminder_tag(c: &Connection, id: &str, expected: &[TagDef]) -> Result<(Settings, usize), String> {
+    let tx = c.unchecked_transaction().map_err(crate::err)?;
+    let mut next = load(&tx).ok_or("读取分类失败，请重新打开设置后再试")?;
+    if next.tags != expected || id.is_empty() || next.tags.iter().filter(|t| t.id == id).count() != 1 {
+        return Err("待办分类已变化，请核对后重新确认".into());
+    }
+    next.tags.retain(|t| t.id != id);
+    save(&tx, &next).map_err(crate::err)?;
+    let changed = db::clear_reminder_tag(&tx, id).map_err(crate::err)?;
+    tx.commit().map_err(crate::err)?;
+    Ok((next, changed))
 }
 
 /// 存本机设置；共用的那部分变了就记一笔，等着同步给别的电脑
@@ -487,6 +617,151 @@ pub fn apply_shared(c: &Connection, value: &str) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_changed_tag_does_not_clear_its_reminders() {
+        let c = db::open(&crate::export::tests::temp("tag-conflict")).unwrap();
+        let before = Settings::default();
+        save(&c, &before).unwrap();
+        let id = db::upsert_reminder(&c, &db::Reminder {
+            title: "周报".into(), tag: Some("work".into()), due_at: db::NO_DATE.into(), ..Default::default()
+        }).unwrap();
+        let mut remote = before.clone();
+        remote.tags[1].name = "家里".into();
+        save(&c, &remote).unwrap();
+        let shared = db::shared_get(&c, SHARED_UID);
+        assert!(delete_reminder_tag(&c, "work", &before.tags).is_err());
+        assert!(delete_reminder_tag(&c, "missing", &remote.tags).is_err());
+        assert_eq!(db::shared_get(&c, SHARED_UID), shared);
+        assert_eq!(load(&c).unwrap().tags, remote.tags);
+        assert_eq!(db::get_reminder(&c, id).unwrap().unwrap().tag.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn tag_delete_rolls_back_settings_and_links_then_can_retry() {
+        let c = db::open(&crate::export::tests::temp("tag-rollback")).unwrap();
+        let mut s = Settings::default();
+        s.widget_prefs.widget_width = 420;
+        save(&c, &s).unwrap();
+        let original = db::kv_get(&c, "settings");
+        let shared = db::shared_get(&c, SHARED_UID);
+        let add = |tag: &str| db::upsert_reminder(&c, &db::Reminder {
+            title: "打卡".into(), tag: Some(tag.into()), due_at: "2030-01-01 09:00".into(),
+            repeat: db::Repeat { kind: "daily".into(), ..Default::default() },
+            snoozed_until: Some(db::NO_DATE.into()), ..Default::default()
+        }).unwrap();
+        let (active, trashed, other) = (add("work"), add("work"), add("life"));
+        db::delete_reminder(&c, trashed).unwrap();
+        c.execute_batch("UPDATE reminders SET dirty=0; UPDATE shared SET dirty=0;
+            CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF tag ON reminders WHEN NEW.tag IS NULL
+            BEGIN SELECT RAISE(ABORT,'simulated failure'); END;").unwrap();
+        assert!(delete_reminder_tag(&c, "work", &s.tags).is_err());
+        assert_eq!(db::kv_get(&c, "settings"), original);
+        assert_eq!(db::shared_get(&c, SHARED_UID), shared);
+        assert_eq!(c.query_row("SELECT count(*) FROM reminders WHERE tag='work' AND dirty=0", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(c.query_row("SELECT dirty FROM shared WHERE uid='settings'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        c.execute_batch("DROP TRIGGER fail_clear").unwrap();
+        let (saved, count) = delete_reminder_tag(&c, "work", &s.tags).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(saved.widget_prefs.widget_width, 420);
+        assert!(!saved.tags.iter().any(|t| t.id == "work"));
+        assert_eq!(db::shared_get(&c, SHARED_UID), Some(serde_json::to_string(&saved.shared()).unwrap()));
+        assert_eq!(c.query_row("SELECT count(*) FROM reminders WHERE tag IS NULL AND dirty=1", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert!(db::get_reminder(&c, trashed).unwrap().is_none());
+        db::restore_reminder(&c, trashed).unwrap();
+        for id in [active, trashed] {
+            let r = db::get_reminder(&c, id).unwrap().unwrap();
+            assert!(r.tag.is_none() && r.paused());
+        }
+        assert_eq!(db::get_reminder(&c, other).unwrap().unwrap().tag.as_deref(), Some("life"));
+    }
+
+    #[test]
+    fn widget_edits_preserve_a_pending_sync_notification() {
+        let c = db::open(&crate::export::tests::temp("widget-sync-window")).unwrap();
+        let mut cached = Settings::default();
+        let mut old_form = cached.clone();
+        save_local(&c, &cached).unwrap();
+        let mut remote = cached.shared();
+        remote.tags.as_mut().unwrap()[0].name = "新分类".into();
+        remote.note_cats.as_mut().unwrap()[0].name = "新文件夹".into();
+        let json = serde_json::to_string(&remote).unwrap();
+        apply_shared(&c, &json).unwrap();
+        let patch = WidgetPatch { widget_width: Some(360), ..Default::default() };
+        save_widget_patch(&c, &mut cached, patch).unwrap();
+        let disk = load(&c).unwrap();
+        assert_eq!(disk.shared(), remote);
+        assert_ne!(cached.shared(), disk.shared(), "仍需通知主窗口和笔记窗口");
+        assert_eq!(cached.widget_prefs, disk.widget_prefs);
+        assert!(db::shared_get(&c, SHARED_UID).is_none());
+        // 附件还在下载时切换显隐，普通保存也不能用旧分类覆盖已同步的值。
+        old_form.widget_hide.push("toread".into());
+        let mut conflict = old_form.clone();
+        conflict.morning = !conflict.morning;
+        assert!(prepare_form(&c, &cached, &mut conflict).is_err());
+        prepare_form(&c, &cached, &mut old_form).unwrap();
+        assert_eq!(old_form.widget_revision, 1);
+        assert_eq!(old_form.widget_prefs.widget_width, 360);
+        assert_eq!(old_form.shared(), remote);
+        save(&c, &old_form).unwrap();
+        assert_eq!(db::shared_get(&c, SHARED_UID), Some(json));
+    }
+
+    #[test]
+    fn widget_updates_only_patch_the_requested_fields() {
+        let c = db::open(&crate::export::tests::temp("widget-patches")).unwrap();
+        let mut current = Settings::default();
+        let edit = |json| serde_json::from_str::<WidgetPatch>(json).unwrap();
+        let a = save_widget_patch(&c, &mut current, edit(r#"{"widget_undated_limit":8}"#)).unwrap();
+        let b = save_widget_patch(&c, &mut current, edit(r#"{"widget_font_size":"xl"}"#)).unwrap();
+        assert_eq!((a.widget_revision, b.widget_revision), (1, 2));
+        assert_eq!(b.prefs.widget_undated_limit, 8);
+        assert_eq!(b.prefs.widget_font_size, "xl");
+        assert_eq!(load(&c).unwrap().widget_revision, 2);
+        assert!(serde_json::from_str::<WidgetPatch>(r#"{"tags":[]}"#).is_err());
+        c.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert!(save_widget_patch(&c, &mut current, edit(r#"{"widget_width":400}"#)).is_err());
+        assert_eq!(current.widget_revision, 2);
+        assert_eq!(current.widget_prefs.widget_width, 300);
+    }
+
+    #[test]
+    fn widget_prefs_upgrade_local_only() {
+        let dir = std::env::temp_dir().join(format!("dingmi-widget-{}", uuid::Uuid::new_v4().simple()));
+        let c = db::open(&dir).unwrap();
+        db::kv_set(&c, "settings", r#"{"widget":true,"widget_hide":["toread"],"widget_glass":true,"hk_flash":"Alt+Q"}"#).unwrap();
+        let mut old = load(&c).unwrap();
+        assert_eq!(old.widget_prefs, WidgetPrefs::default());
+        let shared = old.shared();
+        old.widget_prefs = WidgetPrefs {
+            widget_today_limit: 4, widget_undated_limit: 8, widget_toread_limit: 9, widget_width: 360,
+            widget_height: "compact".into(), widget_font_size: "xl".into(), widget_font: "system".into(),
+        };
+        assert_eq!(old.shared(), shared);
+        save_local(&c, &old).unwrap();
+        let json = serde_json::to_value(&old).unwrap();
+        assert_eq!(json["widget_undated_limit"], 8);
+        assert!(db::shared_get(&c, SHARED_UID).is_none());
+        apply_shared(&c, &serde_json::to_string(&shared).unwrap()).unwrap();
+        let read = load(&c).unwrap();
+        assert_eq!(read.widget_prefs, old.widget_prefs);
+        assert!(read.widget && read.widget_glass);
+        assert_eq!(read.widget_hide, ["toread"]);
+        assert_eq!(read.hk_flash, "Alt+Q");
+    }
+
+    #[test]
+    fn widget_prefs_limits() {
+        let mut p = WidgetPrefs {
+            widget_today_limit: 0, widget_undated_limit: 21, widget_toread_limit: 3, widget_width: u32::MAX,
+            widget_height: "legacy".into(), widget_font_size: "xxl".into(), widget_font: String::new(),
+        };
+        p.normalize();
+        assert_eq!(p, WidgetPrefs { widget_today_limit: 1, widget_undated_limit: 20, widget_width: 480, ..Default::default() });
+        p.widget_width = 315;
+        p.normalize();
+        assert_eq!(p.widget_width, 320);
+    }
 
     #[test]
     fn shared_part_and_merge() {

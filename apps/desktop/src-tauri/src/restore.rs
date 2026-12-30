@@ -177,6 +177,9 @@ pub fn merge_in(c: &Connection, data_dir: &Path, u: &Unpacked, replace: bool, re
     let tx = c.unchecked_transaction().map_err(err)?;
     if replace {
         db::wipe_synced(&tx).map_err(err)?;
+    } else {
+        // 合并导入也不沿用本机之前的批量恢复预选，失败时随事务回滚。
+        crate::batch::clear_hints(&tx).map_err(err)?;
     }
     let mut reminders = Vec::new();
     loop {

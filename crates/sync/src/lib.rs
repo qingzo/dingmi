@@ -9,7 +9,7 @@ mod conn;
 mod pair;
 pub mod ws;
 
-pub use conn::{accept, connect, generate_keypair, NoiseConn, Pending};
+pub use conn::{accept, connect, generate_keypair, NoiseConn, Pending, MAX_MSG};
 pub use pair::PairCode;
 
 use serde::{Deserialize, Serialize};

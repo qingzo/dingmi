@@ -19,7 +19,7 @@ use super::records::{self, Payload};
 use crate::{clock, db};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -285,8 +285,9 @@ pub fn push(db: &Mutex<Connection>, data_dir: &Path, f: &Folder) -> Result<usize
         return Err("找不到同步文件夹".into());
     }
     let mut total = 0;
+    let mut skipped = HashSet::new();
     loop {
-        let batch = records::dirty(&db.lock().unwrap(), BATCH).map_err(err)?;
+        let mut batch = records::dirty_excluding(&db.lock().unwrap(), BATCH, true, &skipped).map_err(err)?;
         if batch.is_empty() {
             break;
         }
@@ -298,12 +299,21 @@ pub fn push(db: &Mutex<Connection>, data_dir: &Path, f: &Folder) -> Result<usize
                 let path = files_dir(f.dir).join(format!("{}.dfile", a.uid));
                 if a.purged {
                     let _ = std::fs::remove_file(&path);
-                } else if !path.exists() {
-                    if let Ok(bytes) = std::fs::read(db::attachment_dir(data_dir).join(&a.file)) {
+                } else if a.only_on.is_none() && !path.is_file() {
+                    let bytes = db::att_path(&db::attachment_dir(data_dir), &a.file).and_then(|p| std::fs::read(p).ok());
+                    if let Some(bytes) = bytes {
                         write_atomic(&path, &crypto::seal_with(f.key, &file_aad(&a.uid), &bytes))?;
+                    } else if records::has_local_file(&db.lock().unwrap(), &a.uid).map_err(err)? {
+                        // 本机原件暂时读不到，记录也留到下次。别的电脑传来、还没下载的附件只传记录。
+                        skipped.insert(d.uid.clone());
                     }
                 }
             }
+        }
+        batch.retain(|d| !skipped.contains(&d.uid));
+        if batch.is_empty() {
+            // 整批都读不到也要继续取后面的记录，不写空日志。
+            continue;
         }
         let seq = next_seq(f);
         let items = batch.iter().map(|d| Item { ver: d.ver.clone(), p: d.payload.clone() }).collect();
@@ -314,6 +324,9 @@ pub fn push(db: &Mutex<Connection>, data_dir: &Path, f: &Folder) -> Result<usize
             records::clear_dirty(&c, d.table, &d.uid, &d.ver).map_err(err)?;
         }
         total += batch.len();
+    }
+    if !skipped.is_empty() {
+        return Err(format!("{} 个本地附件暂时读不到，请检查文件或解除占用，稍后会重试", skipped.len()));
     }
     if total > 0 {
         compact(db, f)?;
@@ -329,11 +342,15 @@ fn compact(db: &Mutex<Connection>, f: &Folder) -> Result<(), String> {
         return Ok(());
     }
     let seq = *logs.last().unwrap();
-    let items = records::all(&db.lock().unwrap())
-        .map_err(err)?
-        .into_iter()
-        .map(|d| Item { ver: d.ver, p: d.payload })
-        .collect();
+    let all = {
+        let c = db.lock().unwrap();
+        // 写完最后一段日志后可能又加了附件。检查和取快照用同一把锁，不能先把没传的附件记录发出去。
+        if !records::dirty(&c, 1).map_err(err)?.is_empty() {
+            return Ok(());
+        }
+        records::all(&c).map_err(err)?
+    };
+    let items = all.into_iter().map(|d| Item { ver: d.ver, p: d.payload }).collect();
     let bytes = seal_bundle(f, "snap", seq, items)?;
     write_atomic(&own.join("snap").join(seq_name(seq, "dsnap")), &bytes)?;
     for s in logs.into_iter().filter(|s| *s <= seq) {
@@ -747,6 +764,129 @@ mod tests {
             pull(&p.db, &p.data, &folder(&dir, p, &key)).unwrap();
             assert_eq!(titles(p).len(), COMPACT_AFTER + 2);
         }
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn unreadable_attachment_retries_after_unlock_without_publishing_early() {
+        let (b, dir, key) = setup("retry");
+        let (a, z) = (pc(&b, 1), pc(&b, 2));
+        let (fa, fz) = (folder(&dir, &a, &key), folder(&dir, &z, &key));
+        // 下一段正好该合快照。原件没传上去时，日志和快照都不能带上这条记录。
+        for i in 1..COMPACT_AFTER {
+            add_reminder(&a, &format!("r{i}"));
+            push(&a.db, &a.data, &fa).unwrap();
+        }
+        let (file, ver) = {
+            let c = a.db.lock().unwrap();
+            let file = db::save_file(&c, &a.data, "image/png", "private.png", b"photo", None, Some("private-id")).unwrap();
+            (file, records::dirty(&c, 1).unwrap().remove(0).ver)
+        };
+        let path = db::attachment_dir(&a.data).join(&file);
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap()
+        };
+        #[cfg(not(windows))]
+        std::fs::rename(&path, b.join("held")).unwrap();
+        assert!(std::fs::read(&path).is_err());
+
+        add_reminder(&a, "同一批的提醒");
+        let error = push(&a.db, &a.data, &fa).unwrap_err();
+        assert!(error.contains("附件") && error.contains("重试"));
+        assert!(!error.contains("private") && !error.contains(b.to_str().unwrap()));
+        let left = records::dirty(&a.db.lock().unwrap(), 2).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!((&*left[0].uid, &left[0].ver), ("private-id", &ver));
+        assert!(!files_dir(&dir).join("private-id.dfile").exists());
+        assert!(push(&a.db, &a.data, &fa).is_err());
+        assert_eq!(next_seq(&fa), COMPACT_AFTER as u64 + 1);
+        compact(&a.db, &fa).unwrap();
+        assert_eq!(last_snapshot(&fa), None);
+        pull(&z.db, &z.data, &fz).unwrap();
+        assert_eq!(titles(&z).len(), COMPACT_AFTER);
+        assert!(db::get_attachment(&z.db.lock().unwrap(), &file).unwrap().is_none());
+
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(not(windows))]
+        std::fs::rename(b.join("held"), &path).unwrap();
+        assert_eq!(push(&a.db, &a.data, &fa).unwrap(), 1);
+        assert_eq!(last_snapshot(&fa), Some(COMPACT_AFTER as u64 + 1));
+        assert_eq!(push(&a.db, &a.data, &fa).unwrap(), 0);
+        pull(&z.db, &z.data, &fz).unwrap();
+        assert_eq!(std::fs::read(db::attachment_dir(&z.data).join(file)).unwrap(), b"photo");
+        drop((a, z));
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn full_batch_of_unreadable_files_does_not_block_later_records() {
+        let (b, dir, key) = setup("skip-batch");
+        let (a, z) = (pc(&b, 1), pc(&b, 2));
+        let fa = folder(&dir, &a, &key);
+        let file = {
+            let c = a.db.lock().unwrap();
+            let tx = c.unchecked_transaction().unwrap();
+            for i in 0..=BATCH {
+                tx.execute(
+                    "INSERT INTO attachments(uid,file,mime,size,sha256,created_at,ver) VALUES(?1,?1||'.png','image/png',1,'','',?2)",
+                    [format!("missing-{i}"), clock::next()],
+                ).unwrap();
+            }
+            let file = db::save_file(&tx, &a.data, "image/png", "", b"ok", None, Some("ready")).unwrap();
+            db::shared_set(&tx, "wrapped", "2026-12-30").unwrap();
+            tx.commit().unwrap();
+            file
+        };
+        let error = push(&a.db, &a.data, &fa).unwrap_err();
+        assert!(error.contains(&(BATCH + 1).to_string()));
+        assert_eq!(records::held_files(&a.db.lock().unwrap()).unwrap() as usize, BATCH + 1);
+        assert_eq!(seqs(&own_dir(&fa).join("log"), "dlog", false), [1]);
+        pull(&z.db, &z.data, &folder(&dir, &z, &key)).unwrap();
+        assert_eq!(db::list_attachments(&z.db.lock().unwrap()).unwrap().len(), 1);
+        assert_eq!(std::fs::read(db::attachment_dir(&z.data).join(file)).unwrap(), b"ok");
+        assert_eq!(db::shared_get(&z.db.lock().unwrap(), "wrapped").as_deref(), Some("2026-12-30"));
+        drop((a, z));
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn metadata_only_attachments_do_not_require_an_upload() {
+        let (b, dir, key) = setup("metadata");
+        let (a, z) = (pc(&b, 1), pc(&b, 2));
+        let (fa, fz) = (folder(&dir, &a, &key), folder(&dir, &z, &key));
+        let pdf = db::save_file(&a.db.lock().unwrap(), &a.data, "application/pdf", "a.pdf", b"pdf", None, Some("doc")).unwrap();
+        push(&a.db, &a.data, &fa).unwrap();
+        // 网盘里已经有原件，本机即使读不到也可以传记录。
+        std::fs::remove_file(db::attachment_dir(&a.data).join(&pdf)).unwrap();
+        db::mark_all_dirty(&a.db.lock().unwrap()).unwrap();
+        assert_eq!(push(&a.db, &a.data, &fa).unwrap(), 1);
+        pull(&z.db, &z.data, &fz).unwrap();
+        // Z 没点开过 PDF，网盘里也暂时看不到它。重新加入时它和 only_on 一样只传记录。
+        std::fs::remove_file(files_dir(&dir).join("doc.dfile")).unwrap();
+        let (only, removed) = {
+            let c = z.db.lock().unwrap();
+            assert!(!records::has_local_file(&c, "doc").unwrap());
+            db::mark_all_dirty(&c).unwrap();
+            let only = db::save_file(&c, &z.data, "image/png", "", b"only", None, Some("only")).unwrap();
+            records::mark_only_here(&c, "only", &a.id).unwrap();
+            let removed = db::save_reminder_pic(&c, &z.data, "image/png", "", b"old", "r").unwrap();
+            db::drop_reminder_pic(&c, &removed).unwrap();
+            db::clean_attachments(&c, &z.data).unwrap();
+            (only, removed)
+        };
+        let stale = files_dir(&dir).join(format!("{}.dfile", removed.trim_end_matches(".png")));
+        std::fs::write(&stale, b"old").unwrap();
+        assert_eq!(push(&z.db, &z.data, &fz).unwrap(), 3);
+        assert!(!records::has_dirty(&z.db.lock().unwrap()));
+        assert!(!stale.exists() && !files_dir(&dir).join("only.dfile").exists());
+        pull(&a.db, &a.data, &fa).unwrap();
+        let got = db::get_attachment(&a.db.lock().unwrap(), &only).unwrap().unwrap();
+        assert_eq!(got.only_on.as_ref(), Some(&a.id));
+        assert!(records::attachment_files(&a.db.lock().unwrap()).unwrap().iter().any(|(_, file, purged)| *file == removed && *purged));
+        drop((a, z));
         let _ = std::fs::remove_dir_all(&b);
     }
 

@@ -1,0 +1,18 @@
+/* 仅在具体分类的周期页多一个批量按钮。长分类、窄窗口时允许换行。 */
+.vh:has(#batch-open:not([hidden])) { flex-wrap: wrap; gap: 8px; }
+.vh:has(#batch-open:not([hidden])) #rem-tag { max-width: min(12em, 36%); overflow: hidden; text-overflow: ellipsis; }
+
+dialog.batch { width: min(480px, 100vw - 48px); max-width: none; max-height: calc(100vh - 48px); border: none; color: var(--ink); grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto auto; }
+dialog.batch:not([open]) { display: none; }
+dialog.batch::backdrop { background: var(--scrim); }
+.batch h4 { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.batch .seg button { flex: 1; padding-block: 5px; }
+.batch-rows { overflow-y: auto; overscroll-behavior: contain; }
+.batch-rows .li { cursor: pointer; overflow-wrap: anywhere; }
+.batch-rows .li input { margin: 0; flex: none; width: 17px; height: 17px; accent-color: var(--accent); cursor: inherit; }
+.batch-rows .li:has(:disabled) { color: var(--ink-3); cursor: default; background: transparent; }
+.batch-rows .li small { margin-top: 2px; }
+.batch-others { padding: 8px 10px 4px; font-size: calc(12px * var(--fs)); color: var(--ink-2); }
+.li + .batch-others { border-top: 1px solid var(--line); margin-top: 6px; }
+.batch .batch-hint { color: var(--ink-2); font-size: calc(12.5px * var(--fs)); overflow-wrap: anywhere; }
+.batch .batch-hint.err { color: var(--danger); }

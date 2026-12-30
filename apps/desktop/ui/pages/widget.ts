@@ -12,17 +12,19 @@ import { icon, type IconName } from "@shared/icons";
 import { editPins, initPins, setPinsConfig } from "../lib/pins";
 import { ReminderInputError } from "../lib/parse";
 import { createQuickSaver, guess, picKey, type Pic } from "../lib/quick";
+import { widgetLayout, widgetList } from "../lib/widget-list";
+import { notesInFolder } from "../lib/note-scope";
+import { mergeWidgetSnapshot, WIDGET_DEFAULTS, type WidgetSnapshot } from "../lib/widget-prefs";
 import { T } from "../text/widget";
 import {
   $, addDays, ago, clockText, dayStr, durText, esc, fireAt, friendlyDT, isLate, isPaused, isRecurring, isRunning, isUndated, undatedTasks, NO_DATE, noteCatDef, parseDT, ringsHere, runMs, setNoteCats, setTags, tagColor, timeOf, weekdayCn,
 } from "@shared/util";
 
 const win = getCurrentWindow();
-/** 「今天」最多几行，「待看」最多几条 */
-const MAX_TODAY = 6;
-const MAX_TOREAD = 3;
-const MAX_UNDATED = 3;
 const TOREAD = "toread";
+const wrap = $("#wrap");
+const scroller = $("#widget-scroll");
+const content = $("#widget-content");
 
 const S = {
   reminders: [] as Reminder[],
@@ -105,7 +107,7 @@ function renderRun() {
   box.hidden = !r;
   if (!r) return;
   box.dataset.rid = String(r.id);
-  box.innerHTML = `${icon("timer", "s16")}<div class="m"><small class="lab"><span class="pulse"></span>${esc(T.running((r.started_at ?? "").slice(11, 16)))}</small><b>${esc(r.title)}</b>
+  box.innerHTML = `${icon("timer", "s16")}<div class="m"><small class="lab"><span class="pulse"></span>${esc(T.running((r.started_at ?? "").slice(11, 16)))}</small><button class="t" title="${esc(r.title)}">${esc(r.title)}</button>
     <span class="clock num" id="run-clock">${clockText(runMs(r))}</span>
     <span class="bt"><button class="btn sm pri" data-runok="${r.id}">${icon("check")}${T.runDone}</button><button class="btn sm ghost" data-rundrop="${r.id}" title="${T.runDropTip}">${T.runDrop}</button></span></div>`;
 }
@@ -126,7 +128,8 @@ function renderNext() {
   box.hidden = !next || hiddenPart("next");
   if (!next) return;
   box.dataset.rid = String(next.id);
-  box.innerHTML = `${icon("bell", "s16")}<div class="m"><b>${esc(next.title)}</b><small class="num">${esc(countdown(fireAt(next)))}</small></div>`;
+  box.title = next.title;
+  box.innerHTML = `${icon("bell", "s16")}<span class="m"><b>${esc(next.title)}</b><small class="num">${esc(countdown(fireAt(next)))}</small></span>`;
 }
 
 /** 前几天就该做、还没做的：写"昨天"或者日期 */
@@ -148,8 +151,8 @@ function remRow(r: Reminder, done: boolean) {
       ? `<span class="runtm"><span class="pulse"></span>${durText(runMs(r) / 1000)}</span>`
       : isUndated(r) ? "" : pastDay(f) || (r.allday ? T.allDay : timeOf(f));
   return `<div class="it${done ? " done" : ""}${fixed ? " fixed" : ""}" data-rid="${r.id}">
-    <button class="task" data-chk="${r.id}" aria-label="${done ? T.undo : T.done}">${icon("check")}</button>
-    <span class="t">${esc(r.title)}</span><span class="tm num${late ? " late" : ""}">${time}</span></div>`;
+    <button class="task" data-chk="${r.id}" ${fixed ? "disabled" : ""} aria-label="${fixed ? T.completed : done ? T.undo : T.done} ${esc(r.title)}">${icon("check")}</button>
+    <button class="t" title="${esc(r.title)}">${esc(r.title)}</button><span class="tm num${late ? " late" : ""}">${time}</span></div>`;
 }
 
 /** 一块的标题：图标、名字，右边收起的箭头 */
@@ -172,10 +175,10 @@ function renderToday() {
   ok.innerHTML = allOk ? `${icon("circle-check", "s16")}<span>${esc(T.allOk(done.length, mascotOn()))}</span>` : "";
   $("#sec-today").hidden = allOk || hiddenPart("today");
   blockHead("today", "sun", T.today);
-  const rows = [...pending.map((r) => remRow(r, false)), ...done.map((r) => remRow(r, true))];
-  const more = rows.length - MAX_TODAY;
-  $("#today").innerHTML = rows.length
-    ? rows.slice(0, MAX_TODAY).join("") + (more > 0 ? `<button class="morelink" data-go="today">${T.moreRows(more)}</button>` : "")
+  const { rows, completed, more } = widgetList(pending, S.settings?.widget_today_limit ?? WIDGET_DEFAULTS.widget_today_limit, done);
+  $("#today").innerHTML = rows.length || completed.length
+    ? rows.map(r => remRow(r, false)).join("") + completed.map(r => remRow(r, true)).join("") +
+      (more > 0 ? `<button class="morelink" data-go="today">${T.moreRows(more)}</button>` : "")
     : `<div class="none">${T.noToday}</div>`;
 }
 
@@ -195,16 +198,13 @@ function renderToread() {
   $("#sec-toread").hidden = !c || hiddenPart("toread");
   if (!c) return;
   blockHead("toread", "bookmark", c.name);
-  const list = S.notes.filter((n) => n.tag === TOREAD).sort((a, b) => b.created_at.localeCompare(a.created_at));
-  const more = list.length - MAX_TOREAD;
-  $("#toread").innerHTML = list.length
-    ? list
-        .slice(0, MAX_TOREAD)
-        .map(
-          (n) =>
-            `<div class="rd" data-nid="${n.id}"><span class="sq" style="${tagColor(c.color)}"></span><span class="t">${esc(n.title.trim() || plain(n.body).slice(0, 30) || T.blankNote)}</span><small>${esc(noteSub(n))}</small></div>`,
-        )
-        .join("") + (more > 0 ? `<button class="morelink" data-go="toread">${T.moreRows(more)}</button>` : "")
+  const list = notesInFolder(S.notes, TOREAD).sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const { rows, more } = widgetList(list, S.settings?.widget_toread_limit ?? WIDGET_DEFAULTS.widget_toread_limit);
+  $("#toread").innerHTML = rows.length
+    ? rows.map(n => {
+        const title = esc(n.title.trim() || plain(n.body).slice(0, 30) || T.blankNote);
+        return `<button class="rd" data-nid="${n.id}" title="${title}"><span class="sq" style="${tagColor(c.color)}"></span><span class="t">${title}</span><small>${esc(noteSub(n))}</small></button>`;
+      }).join("") + (more > 0 ? `<button class="morelink" data-go="toread">${T.moreRows(more)}</button>` : "")
     : `<div class="none">${esc(T.noToread(c.name))}</div>`;
 }
 
@@ -214,12 +214,29 @@ function renderUndated() {
   box.hidden = !tasks.length || hiddenPart("undated");
   if (box.hidden) return;
   blockHead("undated", "list-todo", T.undated(tasks.length));
-  const more = tasks.length - MAX_UNDATED;
-  $("#undated").innerHTML = tasks.slice(0, MAX_UNDATED).map(r => remRow(r, false)).join("") +
+  const { rows, more } = widgetList(tasks, S.settings?.widget_undated_limit ?? WIDGET_DEFAULTS.widget_undated_limit);
+  $("#undated").innerHTML = rows.map(r => remRow(r, false)).join("") +
     (more > 0 ? `<button class="morelink" data-go="todos">${T.moreUndated(more)}</button>` : "");
 }
 
+/** 定时刷新时还原原本聚焦的列表按钮。按记录定位，避免勾完一条后焦点落到另一条的完成按钮上。 */
+function rememberListFocus() {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLButtonElement) || !active.matches(".it button,.rd,.morelink,.run button")) return;
+  const section = active.closest<HTMLElement>(".blk,.run")!;
+  const keyboard = active.matches(":focus-visible");
+  const action = ["data-nid", "data-chk", "data-runok", "data-rundrop", "data-go"].find(name => active.hasAttribute(name));
+  const selector = action ? `[${action}="${active.getAttribute(action)}"]` : `[data-rid="${active.closest<HTMLElement>("[data-rid]")!.dataset.rid}"] .t`;
+  return () => {
+    const target = section.querySelector<HTMLButtonElement>(selector);
+    if (section.hidden || !target || target.disabled) scroller.focus({ preventScroll: true });
+    else target.focus({ preventScroll: !keyboard });
+  };
+}
+
 function render() {
+  const scrollTop = scroller.scrollTop;
+  const restoreFocus = rememberListFocus();
   for (const el of document.querySelectorAll<HTMLElement>("[data-part]")) el.hidden = hiddenPart(el.dataset.part!);
   for (const id of ["today", "undated", "toread", "pins"]) $(`#sec-${id}`).classList.toggle("closed", folded.includes(id));
   blockHead("pins", "pin", T.pins);
@@ -229,6 +246,9 @@ function render() {
   renderToday();
   renderUndated();
   renderToread();
+  scroller.hidden = !content.querySelector(":scope > :not([hidden])");
+  scroller.scrollTop = scrollTop;
+  restoreFocus?.();
 }
 
 async function load() {
@@ -238,8 +258,16 @@ async function load() {
   else render();
 }
 
+let earlyPrefs: WidgetSnapshot | undefined;
+function applyText(s: WidgetSnapshot) {
+  document.body.dataset.font = s.widget_font;
+  document.body.dataset.size = s.widget_font_size;
+}
+
 async function loadSettings(s?: Settings) {
-  S.settings = s ?? (await api.getSettings());
+  S.settings = mergeWidgetSnapshot(s ?? (await api.getSettings()), S.settings ?? earlyPrefs);
+  earlyPrefs = undefined;
+  applyText(S.settings);
   setTags(S.settings.tags);
   setNoteCats(S.settings.note_cats);
   setPinsConfig(S.settings.launcher);
@@ -248,6 +276,7 @@ async function loadSettings(s?: Settings) {
 
 /** 不会变的那些字和图标 */
 function paintStatic() {
+  scroller.setAttribute("aria-label", T.lists);
   const mb = $("#menu-btn");
   mb.innerHTML = icon("ellipsis", "s16");
   mb.title = T.more;
@@ -280,30 +309,53 @@ function tint(): [number, number, number, number] {
 
 /** 按设置换底（Rust 那边跟着改窗口大小，卡片在屏幕上不动），顺便显示出来（不抢焦点） */
 async function applyLook() {
-  document.body.classList.toggle("glass", !!S.settings?.widget_glass);
+  if (document.body.classList.contains("moving")) return;
   const glass = await api.widgetShow(tint());
   // 系统上不了毛玻璃（Windows 10 等）就是不透明的
   document.body.classList.toggle("glass", glass);
-  fit();
+  await fit(true);
 }
 
 // ---------- 窗口跟着卡片的高度走 ----------
 
-let lastH = 0;
-async function fit() {
-  // 菜单打开时窗口至少要能放下菜单
+let lastH = 0, lastMinH = 0, lastDpr = 0;
+async function fit(force = false, startingMove = false) {
   const menu = $("#menu");
-  const h = Math.ceil(Math.max($("#wrap").offsetHeight, menu.hidden ? 0 : menu.getBoundingClientRect().bottom + 12));
-  if (h !== lastH) {
-    lastH = h;
-    await api.fitWindow(h);
+  const menuBottom = menu.hidden ? 0 : $("#w").offsetTop + menu.offsetTop + menu.scrollHeight + 12;
+  // 从内容顶部量到首个可操作项的底部，带上前面的标题和间距，不随列表滚动而变。
+  const list = content.getBoundingClientRect();
+  const first = content.querySelector(":scope > :is(.run, .next):not([hidden]), :scope > .blk:not([hidden], .closed) :is(.it, .rd, .pin)")
+    ?? content.querySelector(":scope > :not([hidden])");
+  const { fixed, height, minHeight } = widgetLayout(
+    wrap.getBoundingClientRect().height, scroller.getBoundingClientRect().height,
+    list.height, menuBottom, first ? first.getBoundingClientRect().bottom - list.top : 0,
+  );
+  scroller.style.setProperty("--fixed", `${fixed}px`);
+  // 移动期间不可按上一次记住的位置重新摆放。
+  if (document.body.classList.contains("moving") && !startingMove) return;
+  if (force || height !== lastH || minHeight !== lastMinH || devicePixelRatio !== lastDpr) {
+    lastH = height;
+    lastMinH = minHeight;
+    lastDpr = devicePixelRatio;
+    await api.fitWindow(height, minHeight);
   }
 }
-new ResizeObserver(() => fit()).observe($("#wrap"));
+// 更新列表可用高度本身会影响 wrap，下一帧再量，避免在 ResizeObserver 回调内改变被观测元素。
+const resize = new ResizeObserver(() => requestAnimationFrame(() => fit()));
+for (const el of [wrap, content, ...content.children, $("#form"), $("#menu"), $("#movebar")]) resize.observe(el);
+window.addEventListener("resize", () => fit());
+function watchDpr() {
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => {
+    watchDpr();
+    fit();
+  }, { once: true });
+}
+watchDpr();
 
 // ---------- 点 ----------
 
 function closeMenu() {
+  if ($("#menu").contains(document.activeElement)) $("#menu-btn").focus();
   $("#menu").hidden = true;
   $("#menu-btn").setAttribute("aria-expanded", "false");
   fit();
@@ -317,9 +369,13 @@ async function menuAction(m: string) {
   else if (m === "pins") {
     setFold("pins", false);
     editPins();
+    $("#sec-pins").scrollIntoView({ block: "nearest" });
+    $("#pins-edit").focus();
   } else if (m === "move") {
     document.body.classList.add("moving");
     $("#movebar").hidden = false;
+    await fit(true, true);
+    $("#move-done").focus();
   }
 }
 
@@ -375,19 +431,24 @@ $("#w").addEventListener("click", async (e) => {
 });
 
 // 移动位置：按住卡片拖（交给系统拖窗口），放好点「好了」记住
-$("#wrap").addEventListener("pointerdown", (e) => {
+wrap.addEventListener("pointerdown", (e) => {
   if (e.button !== 0 || !document.body.classList.contains("moving") || (e.target as HTMLElement).closest(".movebar button")) return;
   win.startDragging();
 });
-function endMove() {
-  document.body.classList.remove("moving");
-  $("#movebar").hidden = true;
-  api.widgetPlace();
+async function endMove(reset = false) {
+  try {
+    await api.widgetPlace(reset);
+  } finally {
+    document.body.classList.remove("moving");
+    $("#movebar").hidden = true;
+    $("#menu-btn").focus();
+    await applyLook();
+  }
 }
 $("#movebar").addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest("button");
   if (b?.id === "move-done") endMove();
-  else if (b?.id === "move-home") api.widgetPlace(true);
+  else if (b?.id === "move-home") endMove(true);
 });
 
 // ---------- 记一句 ----------
@@ -499,6 +560,19 @@ document.addEventListener("keydown", (e) => {
 (async () => {
   paintStatic();
   await initPins(() => !hiddenPart("pins"));
+  // 先订阅再读初始设置，避免启动过程中丢掉滑块的最后一次更新。
+  await listen<WidgetSnapshot>("widget-prefs-changed", (e) => {
+    if (!S.settings) {
+      earlyPrefs = mergeWidgetSnapshot(e.payload, earlyPrefs);
+      return;
+    }
+    if (e.payload.widget_revision <= S.settings.widget_revision) return;
+    Object.assign(S.settings, e.payload);
+    applyText(S.settings);
+    render();
+    // 宽度和高度由原生端按设置计算，内容等高时也要重新申请。
+    void fit(true);
+  });
   await loadSettings();
   await load();
   await fit();
@@ -515,5 +589,9 @@ document.addEventListener("keydown", (e) => {
     await applyLook();
   });
   // 倒计时、「今天」、团子猫睡没睡跟着时间走
-  setInterval(render, 30000);
+  setInterval(() => {
+    render();
+    // 拔屏、移动任务栏后，窗口可能没有收到 resize。
+    fit(true);
+  }, 30000);
 })();

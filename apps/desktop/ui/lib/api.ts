@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Reminder, Repeat, Tag, TagDef } from "@shared/types";
+import type { WidgetPrefs, WidgetSnapshot } from "./widget-prefs";
 export type { Reminder, Repeat, RepeatKind, Tag, TagDef } from "@shared/types";
 
 export interface Note {
@@ -78,7 +79,17 @@ export interface OtpTrash {
   deleted_at: string;
 }
 
-export interface Settings {
+/** 同一次读取的提醒和版本。确认操作时由 Rust 再核对版本。 */
+export interface BatchEntry {
+  id: number;
+  uid: string;
+  ver: string;
+  reminder: Reminder;
+  suggested: boolean;
+  next_at: string | null;
+}
+
+export interface Settings extends WidgetSnapshot {
   hk_flash: string;
   hk_qnote: string;
   hk_main: string;
@@ -121,7 +132,7 @@ export interface Settings {
   note_cats: TagDef[];
   /** 桌面组件（只属于这台电脑） */
   widget: boolean;
-  /** 桌面组件里不显示的几块：next / today / toread / pins / input */
+  /** 桌面组件里不显示的几块：next / today / undated / toread / pins / input */
   widget_hide: string[];
   /** 桌面组件用毛玻璃的底（只属于这台电脑）；默认不透明 */
   widget_glass: boolean;
@@ -655,6 +666,9 @@ export const api = {
   /** until：snooze_to 时推迟到的时间 "YYYY-MM-DD HH:MM" */
   reminderAction: (id: number, action: ReminderAction, until?: string) =>
     invoke<Reminder>("reminder_action", { id, action, until: until ?? null }),
+  batchPreview: (tag: string) => invoke<BatchEntry[]>("batch_preview", { tag }),
+  batchApply: (tag: string, pause: boolean, selected: (Pick<BatchEntry, "uid" | "ver"> & { next_at?: string | null })[]) =>
+    invoke<number>("batch_apply", { tag, pause, selected }),
   getQueue: () => invoke<Reminder[]>("get_queue"),
   heldReminders: () => invoke<Reminder[]>("held_reminders"),
   /** 上次专注结束时一起放出来、还没处理的提醒 id */
@@ -705,9 +719,8 @@ export const api = {
   noteWindows: () => invoke<number[]>("note_windows"),
   saveNote: (note: Note, expected?: Note) => invoke<Note>("save_note", { note, expected }),
   deleteNote: (id: number) => invoke<void>("delete_note", { id }),
-  /** 分类删掉后，把用到它的提醒和笔记改成没有分类 */
-  /** 删掉分类后清掉用着它的：notes 为 true 时是笔记分类 */
-  clearTag: (tag: Tag, notes = false) => invoke<number>("clear_tag", { tag, notes }),
+  /** 一次删除待办分类及关联，若确认后分类列表变动则整批取消。 */
+  deleteReminderTag: (id: Tag, expectedTags: TagDef[]) => invoke<number>("delete_reminder_tag", { id, expectedTags }),
   /** 笔记拖进文件夹：只换分类，不算改过（需求-1.x 第 45.3 节） */
   setNoteTag: (id: number, tag: Tag | null) => invoke<void>("set_note_tag", { id, tag }),
   /** 删掉笔记文件夹：里面的笔记和子文件夹放回上一层，回挪了几篇 */
@@ -823,6 +836,7 @@ export const api = {
   restoreApply: (path: string, replace: boolean, remap: string[] = []) => invoke<Restored>("restore_apply", { path, replace, remap }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  saveWidgetPrefs: (prefs: Partial<WidgetPrefs>) => invoke<WidgetSnapshot>("save_widget_prefs", { prefs }),
   /** 写东西时顺手加一个分类（同名的已经有了就回那个） */
   addCategory: (field: "tags" | "note_cats", name: string) => invoke<TagDef>("add_category", { field, name }),
   dataPath: () => invoke<string>("data_path"),
@@ -883,7 +897,7 @@ export const api = {
   wrapStatus: () => invoke<boolean>("wrap_status"),
   wrapDone: () => invoke<void>("wrap_done"),
   /** 窗口跟着网页的高度变；带上 devicePixelRatio，Windows「文本大小」把网页放大了的话窗口跟着大（win.rs 的 page_scale） */
-  fitWindow: (height: number) => invoke<void>("fit_window", { height, dpr: devicePixelRatio }),
+  fitWindow: (height: number, minHeight?: number) => invoke<void>("fit_window", { height, minHeight, dpr: devicePixelRatio }),
   /** 显示这个窗口但不抢焦点（提醒卡片、开场白、收尾） */
   showQuiet: () => invoke<void>("show_quiet"),
   /** 快捷框拖完了，记下位置 */

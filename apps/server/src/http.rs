@@ -23,7 +23,7 @@
 //!   同步域名的请求交给 [`respond`]，当成已经是 HTTPS（外面一定是宝塔的 443）
 
 use crate::admin::SPACE_OFF;
-use crate::net::{Reject, Server, MAX_FILE, MAX_INBOX_ITEM};
+use crate::net::{Reject, Server, MAX_FILE, MAX_INBOX_ITEM, PUSH_FAILED};
 use dingmi_sync::{ws, Record};
 use serde::Deserialize;
 use http_body_util::{BodyExt, Full, Limited};
@@ -314,8 +314,10 @@ async fn sync_api(req: Request<Incoming>, path: &str, ip: IpAddr, server: &Arc<S
         let Ok(p) = serde_json::from_slice::<PushBody>(&body) else {
             return reply(StatusCode::BAD_REQUEST, TEXT, "内容不对");
         };
-        let Ok(acks) = server.push_records(&space, &format!("phone:{phone}"), p.items) else {
-            return reply(StatusCode::INSUFFICIENT_STORAGE, TEXT, server.full_msg(&space));
+        let acks = match server.push_records(&space, &format!("phone:{phone}"), p.items) {
+            Ok(acks) => acks,
+            Err(Reject::Quota) => return reply(StatusCode::INSUFFICIENT_STORAGE, TEXT, server.full_msg(&space)),
+            Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, TEXT, PUSH_FAILED),
         };
         server.store.touch_phone(&phone);
         return json(StatusCode::OK, serde_json::json!({ "acks": acks }));

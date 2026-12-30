@@ -18,33 +18,37 @@
       <div class="sub" id="w-sub"></div>
       <div class="menu" id="menu" role="menu" hidden></div>
 
-      <div class="run" id="run" hidden></div>
-      <div class="next" id="next" data-part="next" hidden></div>
-      <div class="allok" id="allok" hidden></div>
+      <div class="widget-scroll" id="widget-scroll" tabindex="0">
+        <div class="widget-content" id="widget-content">
+          <div class="run" id="run" hidden></div>
+          <button class="next" id="next" data-part="next" hidden></button>
+          <div class="allok" id="allok" hidden></div>
 
-      <div class="blk" id="sec-today" data-part="today">
-        <button class="bh" data-fold="today"></button>
-        <div class="bd" id="today"></div>
-      </div>
+          <div class="blk" id="sec-today" data-part="today">
+            <button class="bh" data-fold="today"></button>
+            <div class="bd" id="today"></div>
+          </div>
 
-      <div class="blk" id="sec-undated" data-part="undated">
-        <button class="bh" data-fold="undated"></button>
-        <div class="bd" id="undated"></div>
-      </div>
+          <div class="blk" id="sec-undated" data-part="undated">
+            <button class="bh" data-fold="undated"></button>
+            <div class="bd" id="undated"></div>
+          </div>
 
-      <div class="blk" id="sec-toread" data-part="toread">
-        <button class="bh" data-fold="toread"></button>
-        <div class="bd" id="toread"></div>
-      </div>
+          <div class="blk" id="sec-toread" data-part="toread">
+            <button class="bh" data-fold="toread"></button>
+            <div class="bd" id="toread"></div>
+          </div>
 
-      <div class="blk" id="sec-pins" data-part="pins">
-        <div class="bh-row"><button class="bh" data-fold="pins"></button><button class="btn sm ghost pe" id="pins-edit" hidden></button></div>
-        <div class="bd">
-          <div class="pins" id="pins"></div>
-          <div class="pin-msg" id="pin-msg" hidden></div>
-          <div class="pin-pop" id="pin-pop" hidden></div>
+          <div class="blk" id="sec-pins" data-part="pins">
+            <div class="bh-row"><button class="bh" data-fold="pins"></button><button class="btn sm ghost pe" id="pins-edit" hidden></button></div>
+            <div class="bd">
+              <div class="pins" id="pins"></div>
+              <div class="pin-msg" id="pin-msg" hidden></div>
+              <div class="pin-pop" id="pin-pop" hidden></div>
+            </div>
+            <div class="drophint" id="drophint" hidden></div>
+          </div>
         </div>
-        <div class="drophint" id="drophint" hidden></div>
       </div>
 
       <form id="form" data-part="input">

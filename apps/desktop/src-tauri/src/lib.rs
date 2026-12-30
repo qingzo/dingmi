@@ -1,5 +1,6 @@
 mod ai;
 mod allow;
+mod batch;
 mod clock;
 mod conversion;
 mod db;
@@ -114,16 +115,16 @@ pub fn dev_data_dir() -> Option<PathBuf> {
 /// 别的电脑改了共用设置：重新读一遍，告诉各个窗口
 pub fn reload_settings(app: &AppHandle) {
     let st = app.state::<AppState>();
-    let Some(s) = settings::load(&st.db.lock().unwrap()) else { return };
-    let changed = {
+    let s = {
+        // 与设置写入保持相同的锁顺序，不能把较早读到的快照安装到较新的内存设置上。
+        let c = st.db.lock().unwrap();
+        let Some(s) = settings::load(&c) else { return };
         let mut cur = st.settings.lock().unwrap();
-        let changed = serde_json::to_string(&*cur).ok() != serde_json::to_string(&s).ok();
+        if serde_json::to_string(&*cur).ok() == serde_json::to_string(&s).ok() { return; }
         *cur = s.clone();
-        changed
+        s
     };
-    if changed {
-        let _ = app.emit("settings-changed", &s);
-    }
+    let _ = app.emit("settings-changed", &s);
 }
 
 /// "今天 15:00" 说成 "15:00"，明天的加"明天"，再往后写日期
@@ -174,7 +175,7 @@ pub fn update_tray(app: &AppHandle) {
     }
     let items = st.tray_sync.lock().unwrap();
     if let Some((status, now)) = items.as_ref() {
-        let _ = status.set_text(if portable::active() { "便携试用版 · 仅本地" } else { sync_line.as_deref().unwrap_or("同步：没有开启") });
+        let _ = status.set_text(if portable::active() { "便携版 · 仅本地" } else { sync_line.as_deref().unwrap_or("同步：没有开启") });
         let _ = now.set_enabled(sync_line.is_some());
     }
     let upd = st.tray_update.lock().unwrap();
@@ -739,6 +740,38 @@ fn reminder_action(
     Ok(saved)
 }
 
+/// 分类「周期」在主窗口会匹配所有周期提醒，只允许按真实分类批量操作。
+fn check_batch_tag(s: &Settings, tag: &str) -> Res<()> {
+    if tag.is_empty() || tag == "cycle" || !s.tags.iter().any(|t| t.id == tag) {
+        return Err("请选择一个有效的待办分类".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn batch_preview(st: tauri::State<'_, AppState>, tag: String) -> Res<Vec<batch::Entry>> {
+    let c = st.db.lock().unwrap();
+    check_batch_tag(&st.settings.lock().unwrap(), &tag)?;
+    batch::preview(&c, &tag)
+}
+
+#[tauri::command]
+async fn batch_apply(app: AppHandle, st: tauri::State<'_, AppState>, tag: String, pause: bool, selected: Vec<batch::Selected>) -> Res<usize> {
+    let ids = {
+        let c = st.db.lock().unwrap();
+        check_batch_tag(&st.settings.lock().unwrap(), &tag)?;
+        batch::apply(&c, &tag, pause, &selected)?
+    };
+    // 事务成功后才从已经释放的专注队列移除。没选中的卡片照常保留。
+    st.focus_batch.lock().unwrap().retain(|id| !ids.contains(id));
+    notify_data(&app);
+    notify_queue(&app);
+    if st.focus_active() {
+        let _ = app.emit("focus-changed", focus_info(&app));
+    }
+    Ok(ids.len())
+}
+
 #[tauri::command]
 fn get_queue(st: tauri::State<AppState>) -> Res<Vec<Reminder>> {
     db::queue(&st.db.lock().unwrap()).map_err(err)
@@ -1096,26 +1129,36 @@ async fn otp_backup_import(app: AppHandle, path: String, password: String) -> Re
 /// 删掉一个笔记文件夹（需求-1.x 第 45.3 节）：里面的笔记和子文件夹放回上一层，不删笔记；返回挪了几篇笔记
 #[tauri::command]
 fn delete_note_folder(app: AppHandle, st: tauri::State<AppState>, id: String) -> Res<usize> {
-    let mut s = st.settings.lock().unwrap().clone();
-    let up = settings::remove_note_cat(&mut s, &id).map_err(|_| "这个文件夹已经不在了")?;
     let c = st.db.lock().unwrap();
-    settings::save(&c, &s).map_err(err)?;
-    let n = db::move_note_tag(&c, &id, up.as_deref()).map_err(err)?;
-    drop(c);
+    let mut s = settings::load(&c).unwrap_or_else(|| st.settings.lock().unwrap().clone());
+    let up = settings::remove_note_cat(&mut s, &id).map_err(|_| "这个文件夹已经不在了")?;
+    let tx = c.unchecked_transaction().map_err(err)?;
+    settings::save(&tx, &s).map_err(err)?;
+    let n = db::move_note_tag(&tx, &id, up.as_deref()).map_err(err)?;
+    tx.commit().map_err(err)?;
     *st.settings.lock().unwrap() = s.clone();
+    drop(c);
     st.sync.poke();
     let _ = app.emit("settings-changed", &s);
     notify_data(&app);
     Ok(n)
 }
 
-/// 删掉了一个分类：用到它的提醒和笔记（包括回收站里的）变成没有分类，返回改了几条
+/// 一次提交分类和待办的关联变化，失败时重新读取已同步的分类。
 #[tauri::command]
-fn clear_tag(app: AppHandle, st: tauri::State<AppState>, tag: String, notes: Option<bool>) -> Res<usize> {
-    let n = db::clear_tag(&st.db.lock().unwrap(), &tag, notes.unwrap_or(false)).map_err(err)?;
-    if n > 0 {
-        notify_data(&app);
-    }
+async fn delete_reminder_tag(app: AppHandle, st: tauri::State<'_, AppState>, id: String, expected_tags: Vec<settings::TagDef>) -> Res<usize> {
+    let result = {
+        let c = st.db.lock().unwrap();
+        let result = settings::delete_reminder_tag(&c, &id, &expected_tags);
+        if let Ok((s, _)) = &result {
+            *st.settings.lock().unwrap() = s.clone();
+        }
+        result
+    };
+    let (s, n) = result.inspect_err(|_| reload_settings(&app))?;
+    let _ = app.emit("settings-changed", &s);
+    notify_data(&app);
+    notify_queue(&app);
     Ok(n)
 }
 
@@ -1663,14 +1706,35 @@ fn get_settings(st: tauri::State<AppState>) -> Settings {
     st.settings.lock().unwrap().clone()
 }
 
+/// 调节组件时只保存本机的七项显示偏好，不改快捷键、自启动或同步记录。
+#[tauri::command]
+async fn save_widget_prefs(app: AppHandle, st: tauri::State<'_, AppState>, prefs: settings::WidgetPatch) -> Res<settings::WidgetSnapshot> {
+    let updated = {
+        let c = st.db.lock().unwrap();
+        let mut current = st.settings.lock().unwrap();
+        settings::save_widget_patch(&c, &mut current, prefs).map_err(err)?
+    };
+    // 只传显示偏好，组件无需重载设备、分类、启动器，也不影响其他窗口。
+    let _ = app.emit_to("widget", "widget-prefs-changed", &updated);
+    Ok(updated)
+}
+
 // 下面几个命令可能会创建窗口，必须是 async：Windows 上在同步命令里建窗口会卡死
 #[tauri::command]
 async fn save_settings(app: AppHandle, st: tauri::State<'_, AppState>, mut settings: Settings) -> Res<()> {
     if portable::active() { settings.autostart = false; }
-    // 扫描的文件夹只能在 launcher_save 里改（要核对是用户选的），这里沿用现在的
-    settings.launcher.dirs = st.settings.lock().unwrap().launcher.dirs.clone();
-    settings::save(&st.db.lock().unwrap(), &settings).map_err(err)?;
-    let custom_changed = std::mem::replace(&mut *st.settings.lock().unwrap(), settings.clone()).launcher.custom != settings.launcher.custom;
+    let custom_changed = {
+        let c = st.db.lock().unwrap();
+        let mut current = st.settings.lock().unwrap();
+        if let Err(message) = settings::prepare_form(&c, &current, &mut settings) {
+            drop(current);
+            drop(c);
+            reload_settings(&app);
+            return Err(message);
+        }
+        settings::save(&c, &settings).map_err(err)?;
+        std::mem::replace(&mut *current, settings.clone()).launcher.custom != settings.launcher.custom
+    };
     if custom_changed {
         launcher::scan(&app);
     }
@@ -1709,7 +1773,8 @@ fn add_category(app: AppHandle, st: tauri::State<AppState>, field: String, name:
     if name.is_empty() {
         return Err("先写上分类的名字".into());
     }
-    let mut s = st.settings.lock().unwrap().clone();
+    let c = st.db.lock().unwrap();
+    let mut s = settings::load(&c).unwrap_or_else(|| st.settings.lock().unwrap().clone());
     let list = match field.as_str() {
         "tags" => &mut s.tags,
         "note_cats" => &mut s.note_cats,
@@ -1728,8 +1793,9 @@ fn add_category(app: AppHandle, st: tauri::State<AppState>, field: String, name:
     let uid = uuid::Uuid::now_v7().simple().to_string();
     let t = settings::TagDef { id: format!("t{}", &uid[uid.len() - 10..]), name, color: color.to_string(), sound: String::new(), parent: None };
     list.push(t.clone());
-    settings::save(&st.db.lock().unwrap(), &s).map_err(err)?;
+    settings::save(&c, &s).map_err(err)?;
     *st.settings.lock().unwrap() = s.clone();
+    drop(c);
     st.sync.poke();
     let _ = app.emit("settings-changed", &s);
     Ok(t)
@@ -1929,8 +1995,8 @@ fn take_nav(st: tauri::State<AppState>) -> Option<Value> {
 }
 
 #[tauri::command]
-fn fit_window(app: AppHandle, window: WebviewWindow, height: f64, dpr: f64) {
-    win::fit(&app, &window, height, dpr);
+fn fit_window(app: AppHandle, window: WebviewWindow, height: f64, dpr: f64, min_height: Option<f64>) {
+    win::fit(&app, &window, height, dpr, min_height);
 }
 
 /// 快捷框被拖到别处了：记下位置，下次在这块屏幕上就出现在那里
@@ -2018,7 +2084,8 @@ async fn launcher_scan_dirs(app: AppHandle) -> Res<Vec<launcher::DirScan>> {
 #[tauri::command]
 fn launcher_save(app: AppHandle, st: tauri::State<AppState>, config: launcher::Config) -> Res<()> {
     let (s, custom_changed) = {
-        let mut s = st.settings.lock().unwrap();
+        let c = st.db.lock().unwrap();
+        let mut s = settings::load(&c).unwrap_or_else(|| st.settings.lock().unwrap().clone());
         // 新加的「自己加的」只能是网址，或者用户刚在对话框里选的、拖进来的（参数也要是快捷方式里本来就有的）：
         // 网页被塞了脚本也不能往启动器里加一个随便哪的程序再打开它
         if let Some(bad) = config.custom.iter().find(|c| !s.launcher.custom.iter().any(|o| o.target == c.target && o.args == c.args) && !launcher::custom_ok(c)) {
@@ -2032,9 +2099,10 @@ fn launcher_save(app: AppHandle, st: tauri::State<AppState>, config: launcher::C
         }
         let changed = s.launcher.custom != config.custom || s.launcher.dirs != config.dirs;
         s.launcher = config;
-        (s.clone(), changed)
+        settings::save_local(&c, &s).map_err(err)?;
+        *st.settings.lock().unwrap() = s.clone();
+        (s, changed)
     };
-    settings::save_local(&st.db.lock().unwrap(), &s).map_err(err)?;
     if custom_changed {
         launcher::scan(&app);
     }
@@ -2382,11 +2450,13 @@ fn widget_place(app: AppHandle, reset: bool) {
 #[tauri::command]
 async fn widget_off(app: AppHandle, st: tauri::State<'_, AppState>) -> Res<()> {
     let s = {
-        let mut s = st.settings.lock().unwrap();
+        let c = st.db.lock().unwrap();
+        let mut s = settings::load(&c).unwrap_or_else(|| st.settings.lock().unwrap().clone());
         s.widget = false;
-        s.clone()
+        settings::save_local(&c, &s).map_err(err)?;
+        *st.settings.lock().unwrap() = s.clone();
+        s
     };
-    settings::save_local(&st.db.lock().unwrap(), &s).map_err(err)?;
     let _ = app.emit("settings-changed", &s);
     win::close_widget(&app);
     Ok(())
@@ -2558,7 +2628,7 @@ pub fn run() {
                 .unwrap_or_else(|| PathBuf::from("."));
             // 数据放在哪（需求-1.x 第 42.8 节）：设置里换了位置的，先搬好再打开数据库
             let opened = if portable::active() {
-                location::Opened { dir: home.clone(), moved_from: None, notice: None, logs: vec![] }
+                location::Opened { dir: home.clone(), moved_from: None, notice: None, logs: vec![], reset_batch_hints: false }
             } else {
                 location::open(&home)
             };
@@ -2571,6 +2641,7 @@ pub fn run() {
                 db::open(&data_dir).inspect_err(|e| diag::log("出错", format!("打不开数据库：{e}")))?
             };
             if portable::active() { diag::init(&data_dir); }
+            opened.reset_batch_hints_if_needed(&home, &conn)?;
             diag::log("启动", format!("叮咪 {} 启动了", app.package_info().version));
             for (kind, msg) in &opened.logs {
                 diag::log(kind, msg);
@@ -2674,6 +2745,8 @@ pub fn run() {
             save_reminder,
             delete_reminder,
             reminder_action,
+            batch_preview,
+            batch_apply,
             get_queue,
             held_reminders,
             focus_batch,
@@ -2698,7 +2771,7 @@ pub fn run() {
             get_note,
             open_note_window,
             note_windows,
-            clear_tag,
+            delete_reminder_tag,
             set_note_tag,
             delete_note_folder,
             list_otps,
@@ -2788,6 +2861,7 @@ pub fn run() {
             list_devices,
             get_settings,
             save_settings,
+            save_widget_prefs,
             add_category,
             data_path,
             local_backups,
@@ -2862,6 +2936,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_requires_a_specific_existing_category() {
+        let s = Settings::default();
+        assert!(check_batch_tag(&s, "work").is_ok());
+        for tag in ["", "cycle", "gone"] {
+            assert!(check_batch_tag(&s, tag).is_err());
+        }
+    }
 
     /// 点过「开始做」的完成时记下用了几秒，正在做清掉；没点过的不记（需求-1.x 第 45.2 节）
     #[test]

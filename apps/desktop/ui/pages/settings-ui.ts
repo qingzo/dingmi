@@ -61,11 +61,11 @@ export function hkMsg(text: string, bad = false) {
 }
 
 /** 存设置（几台电脑共用的会同步过去）；存好了回 true */
-export async function saveSettings(): Promise<boolean> {
-  if (!S.settings) return false;
+export async function saveSettings(form: Settings | null = S.settings): Promise<boolean> {
+  if (!form) return false;
   let ok = true;
   try {
-    await api.saveSettings(S.settings);
+    await api.saveSettings(form);
     hkMsg("");
   } catch (e) {
     // 设置已经存好了，只是有快捷键注册不上：这类提示放在「快捷键」下面

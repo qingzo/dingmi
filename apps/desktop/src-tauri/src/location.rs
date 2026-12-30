@@ -24,6 +24,9 @@ struct Loc {
     /// 要去的地方本来就是叮咪的数据（重装系统后指回去）：直接换过去用，不搬
     #[serde(default)]
     existing: bool,
+    /// 已经记下了新库的位置，等打开数据库后再清掉它带来的批量恢复预选
+    #[serde(default)]
+    reset_batch_hints: bool,
 }
 
 fn read(home: &Path) -> Loc {
@@ -63,17 +66,45 @@ pub struct Opened {
     pub dir: PathBuf,
     /// 这次刚从哪里搬过来（设置里存着的绝对路径要跟着改）
     pub moved_from: Option<PathBuf>,
+    pub reset_batch_hints: bool,
     /// 要告诉用户的：搬好了 / 没搬成
     pub notice: Option<String>,
     /// 这时日志还没开始记（日志放在数据文件夹里），先攒着，定下文件夹以后再记
     pub logs: Vec<(&'static str, String)>,
 }
 
+impl Opened {
+    /// 清成功才销掉标记。中途退出或数据库打不开，下次启动接着清，不能带着旧预选开始使用。
+    pub fn reset_batch_hints_if_needed(&self, home: &Path, conn: &rusqlite::Connection) -> std::io::Result<()> {
+        if !self.reset_batch_hints {
+            return Ok(());
+        }
+        let mut l = read(home);
+        let dir = l.dir.as_deref().map(Path::new).unwrap_or(home);
+        if !l.reset_batch_hints || !same(dir, &self.dir) || !conn.path().is_some_and(|p| same(Path::new(p), &dir.join("dingmi.db"))) {
+            return Err(std::io::Error::other("数据位置和打开的数据库不一致，未清除批量恢复预选"));
+        }
+        crate::batch::clear_hints(conn).map_err(std::io::Error::other)?;
+        l.reset_batch_hints = false;
+        write(home, &l)
+    }
+}
+
 /// 要搬的先搬好，再定下这次用哪个文件夹。找不到那个文件夹（U 盘拔了、盘符变了）时问用户，不悄悄新建一份空的
 pub fn open(home: &Path) -> Opened {
+    open_with(home, ask_missing)
+}
+
+fn open_with(home: &Path, ask_missing: impl Fn(&Path) -> Missing) -> Opened {
     let mut l = read(home);
     let from = l.dir.as_deref().map(PathBuf::from).unwrap_or_else(|| home.to_path_buf());
-    let mut out = Opened { dir: from.clone(), moved_from: None, notice: None, logs: Vec::new() };
+    let mut out = Opened { dir: from.clone(), moved_from: None, reset_batch_hints: false, notice: None, logs: Vec::new() };
+    let save = |l: &Loc, out: &mut Opened| {
+        if let Err(e) = write(home, l) {
+            out.logs.push(("出错", format!("记不下数据放在哪：{e}")));
+        }
+    };
+    let mut switching = false;
     if let Some(to) = l.moving.take().map(PathBuf::from) {
         let r = if l.existing { Ok(None) } else { move_all(&from, &to) };
         match r {
@@ -81,6 +112,7 @@ pub fn open(home: &Path) -> Opened {
                 out.logs.push(("数据", format!("数据{}：{} → {}", if l.existing { "换到已有的" } else { "搬好了" }, from.display(), to.display())));
                 let aside = aside.map(|a| format!("。那里原来的一份旧数据没有盖掉，挪到了 {}，用不着的话可以删掉", a.display())).unwrap_or_default();
                 l.dir = (!same(&to, home)).then(|| to.display().to_string());
+                switching = l.existing;
                 out.moved_from = (!l.existing).then(|| from.clone());
                 out.notice = Some(format!("数据现在放在 {}{aside}", to.display()));
             }
@@ -90,8 +122,9 @@ pub fn open(home: &Path) -> Opened {
             }
         }
         l.existing = false;
-        if let Err(e) = write(home, &l) {
-            out.logs.push(("出错", format!("记不下数据放在哪：{e}")));
+        // 搬家已经动了原文件，立即记下结果。换已有库要等缺盘提示后才知道最终用哪个库。
+        if !switching {
+            save(&l, &mut out);
         }
     }
     out.dir = l.dir.as_deref().map(PathBuf::from).unwrap_or_else(|| home.to_path_buf());
@@ -100,13 +133,19 @@ pub fn open(home: &Path) -> Opened {
             Missing::Retry => continue,
             Missing::Default => {
                 l.dir = None;
-                let _ = write(home, &l);
+                switching = true;
                 out.logs.push(("数据", format!("找不到 {}，这次用默认位置", out.dir.display())));
                 out.dir = home.to_path_buf();
             }
             Missing::Quit => std::process::exit(0),
         }
     }
+    if switching {
+        // 从默认位置选了一个已拔掉的盘，又退回默认位置，仍然是原库。
+        l.reset_batch_hints = !same(&from, &out.dir);
+        save(&l, &mut out);
+    }
+    out.reset_batch_hints = l.reset_batch_hints;
     out
 }
 
@@ -325,11 +364,86 @@ pub fn plan(home: &Path, c: &Check) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db;
+
+    const HINTS: &str = "batch_pause_hints";
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dingmi-loc-{name}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn switch_existing_clears_only_imported_hints_and_retries_after_interruption() {
+        let home = tmp("source");
+        let other = tmp("other");
+        let source = db::open(&home).unwrap();
+        db::kv_set(&source, HINTS, "source").unwrap();
+        let target = db::open(&other).unwrap();
+        db::kv_set(&target, HINTS, "imported").unwrap();
+        db::kv_set(&target, "keep", "untouched").unwrap();
+        drop(target);
+        plan(&home, &check(&home, &other)).unwrap();
+
+        // 换完位置、还没打开数据库就退出；之后清除失败也不能丢掉待办标记。
+        assert!(open(&home).reset_batch_hints);
+        let retry = open(&home);
+        assert!(retry.reset_batch_hints && same(&retry.dir, &other));
+        assert!(retry.reset_batch_hints_if_needed(&home, &source).is_err());
+        let target = db::open(&other).unwrap();
+        target.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert!(retry.reset_batch_hints_if_needed(&home, &target).is_err());
+        assert_eq!(db::kv_get(&target, HINTS).as_deref(), Some("imported"));
+        target.execute_batch("PRAGMA query_only=OFF").unwrap();
+        open(&home).reset_batch_hints_if_needed(&home, &target).unwrap();
+        assert_eq!(db::kv_get(&target, HINTS), None);
+        assert_eq!(db::kv_get(&target, "keep").as_deref(), Some("untouched"));
+        assert_eq!(db::kv_get(&source, HINTS).as_deref(), Some("source"));
+
+        // 在新库里重新批量暂停，正常重启不能再清。
+        db::kv_set(&target, HINTS, "local").unwrap();
+        drop(target);
+        let reopened = open(&home);
+        assert!(!reopened.reset_batch_hints);
+        let target = db::open(&reopened.dir).unwrap();
+        reopened.reset_batch_hints_if_needed(&home, &target).unwrap();
+        assert_eq!(db::kv_get(&target, HINTS).as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn moving_the_same_database_keeps_hints() {
+        let home = tmp("move-hints");
+        let far = tmp("move-hints-far");
+        db::kv_set(&db::open(&home).unwrap(), HINTS, "local").unwrap();
+        for to in [&far, &home] {
+            plan(&home, &check(&home, to)).unwrap();
+            let moved = open(&home);
+            assert!(same(&moved.dir, to) && moved.moved_from.is_some() && !moved.reset_batch_hints);
+            let c = db::open(&moved.dir).unwrap();
+            moved.reset_batch_hints_if_needed(&home, &c).unwrap();
+            assert_eq!(db::kv_get(&c, HINTS).as_deref(), Some("local"));
+        }
+    }
+
+    #[test]
+    fn missing_drive_resets_hints_only_when_fallback_changes_database() {
+        let home = tmp("fallback");
+        let missing = tmp("missing").join("unplugged").display().to_string();
+        let c = db::open(&home).unwrap();
+        db::kv_set(&c, HINTS, "local").unwrap();
+        write(&home, &Loc { moving: Some(missing.clone()), existing: true, ..Loc::default() }).unwrap();
+        let stayed = open_with(&home, |_| Missing::Default);
+        assert!(same(&stayed.dir, &home) && !stayed.reset_batch_hints);
+        stayed.reset_batch_hints_if_needed(&home, &c).unwrap();
+        assert_eq!(db::kv_get(&c, HINTS).as_deref(), Some("local"));
+
+        write(&home, &Loc { dir: Some(missing), ..Loc::default() }).unwrap();
+        let fallback = open_with(&home, |_| Missing::Default);
+        assert!(same(&fallback.dir, &home) && fallback.reset_batch_hints);
+        open(&home).reset_batch_hints_if_needed(&home, &c).unwrap();
+        assert_eq!(db::kv_get(&c, HINTS), None);
+        assert!(!open(&home).reset_batch_hints);
     }
 
     #[test]

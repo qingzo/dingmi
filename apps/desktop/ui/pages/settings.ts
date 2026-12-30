@@ -9,6 +9,8 @@ import { iconHtml, visible } from "../lib/launch";
 import { checkKey } from "../lib/webkey";
 import { CUSTOM, ring, SOUNDS } from "../lib/sound";
 import { findRows, markName, rowsOf, type Found } from "../lib/setfind";
+import { mergeWidgetSnapshot, WIDGET_DEFAULTS, type WidgetPrefs } from "../lib/widget-prefs";
+import { parseWidgetLimit, widgetWrites } from "../lib/widget-settings";
 import { icon, type IconName } from "@shared/icons";
 import { appIcon, cat } from "@shared/mascot";
 import { $, $$, esc, hotkeyFromEvent, hotkeyText, MAX_NOTE_CATS, noteCatDef, noteCatDepth, noteCatList, setNoteCats, setTags, tagColor, tagList, TAG_COLORS, toast } from "@shared/util";
@@ -198,7 +200,7 @@ const PAGE: Record<PageId, (s: Settings) => string | Promise<string>> = {
   quick: quickHtml,
   widget: widgetHtml,
   ai: aiHtml,
-  sync: () => portable ? head("便携试用版", "仅本地使用，暂不支持同步和云备份。") : syncPageHtml(),
+  sync: () => portable ? head("便携版 · 仅本地", "暂不支持同步和云备份。") : syncPageHtml(),
   data: dataHtml,
   about: aboutHtml,
 };
@@ -470,6 +472,8 @@ const CAT_KINDS: Record<CatKindKey, CatKind> = {
 /** 正在改名字的那个（"tag:id"）、正在加新分类的那一种 */
 let catEdit = "";
 let catAdding: CatKindKey | "" = "";
+// 第一次点击时冻结显示中的分类，不能把同步后的新列表当成用户确认的内容。
+const pendingTagDeletes = new WeakMap<HTMLElement, TagDef[]>();
 
 function renderCats() {
   (Object.keys(CAT_KINDS) as CatKindKey[]).forEach(renderCatRows);
@@ -518,11 +522,20 @@ function catMsg(k: CatKindKey, text: string) {
 /** 分类改了：存设置（几台电脑共用），各处跟着刷新 */
 async function saveCats(k: CatKindKey, list: TagDef[]) {
   const kind = CAT_KINDS[k];
-  S.settings![kind.field] = list;
-  kind.apply(list);
-  await saveSettings();
+  const before = S.settings;
+  if (!before) return false;
+  if (!await saveSettings({ ...before, [kind.field]: list })) {
+    renderCats();
+    return false;
+  }
+  // 若保存过程中已收到设置广播，沿用广播中的最新值。
+  if (S.settings === before) {
+    before[kind.field] = list;
+    kind.apply(list);
+  }
   hooks.renderAll();
   renderCats();
+  return true;
 }
 
 /** 同名的已经有了：笔记文件夹只看同一层 */
@@ -541,8 +554,7 @@ async function addCat(k: CatKindKey) {
   const color = TAG_COLORS.find((c) => !usedColors.has(c)) ?? "gray";
   const id = "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
   catMsg(k, "");
-  await saveCats(k, [...list, { id, name, color }]);
-  toast(T.catAdded(name));
+  if (await saveCats(k, [...list, { id, name, color }])) toast(T.catAdded(name));
 }
 
 async function renameCat(inp: HTMLInputElement) {
@@ -558,8 +570,7 @@ async function renameCat(inp: HTMLInputElement) {
     return renderCats();
   }
   catMsg(k, "");
-  await saveCats(k, CAT_KINDS[k].list().map((t) => (t.id === id ? { ...t, name } : t)));
-  toast(T.catRenamed);
+  if (await saveCats(k, CAT_KINDS[k].list().map((t) => (t.id === id ? { ...t, name } : t)))) toast(T.catRenamed);
 }
 
 /** 分类那几行里的按钮，处理了返回 true */
@@ -599,8 +610,10 @@ async function catClick(el: HTMLElement): Promise<boolean> {
   }
   const del = el.closest<HTMLElement>("[data-tdel]");
   if (!del) return true;
-  const t = kind.list().find((x) => x.id === id)!;
+  const t = kind.list().find((x) => x.id === id);
+  if (!t || !del.isConnected) return true;
   if (!armed(del, T.catDelSure)) {
+    if (k === "tag") pendingTagDeletes.set(del, structuredClone(kind.list()));
     const up = k === "ncat" ? noteCatDef(t.parent) : undefined;
     catMsg(k, up ? T.ncatDelAsk(t.name, up.name) : T.catDelAsk(t.name, kind.used(id), kind.what));
     return true;
@@ -617,9 +630,19 @@ async function catClick(el: HTMLElement): Promise<boolean> {
     toast(T.catDeleted(t.name));
     return true;
   }
-  await saveCats(k, kind.list().filter((x) => x.id !== id));
-  await api.clearTag(id, false).catch((e) => catMsg(k, T.catClearFail(kind.what, errText(e))));
-  toast(T.catDeleted(t.name));
+  const expected = pendingTagDeletes.get(del);
+  if (!expected) return true;
+  pendingTagDeletes.delete(del);
+  del.setAttribute("disabled", "");
+  try {
+    await api.deleteReminderTag(id, expected);
+    toast(T.catDeleted(t.name));
+  } catch (e) {
+    // 不重试清空关联。失败后再次删除必须从第一步确认开始。
+    renderCatRows(k);
+    catMsg(k, errText(e));
+    toast(errText(e));
+  }
   return true;
 }
 
@@ -1025,9 +1048,71 @@ async function quickClick(el: HTMLElement): Promise<boolean> {
 /** 这台电脑能不能开毛玻璃（Windows 11 才有）；还没问过是 null */
 let glassOk: boolean | null = null;
 
+const widgetDisplay = widgetWrites(async (patch) => {
+  if (!S.settings) return;
+  const saved = await api.saveWidgetPrefs(patch);
+  Object.assign(S.settings, mergeWidgetSnapshot(saved, S.settings));
+}, syncWidgetControls, (e) => toast(T.saveFail(errText(e))));
+
+type WidgetLimitKey = "widget_today_limit" | "widget_undated_limit" | "widget_toread_limit";
+type WidgetChoice = "widget_height" | "widget_font_size" | "widget_font";
+
+function widgetPart(s: Settings, prefs: WidgetPrefs, p: typeof T.partsList[number]) {
+  const id = `part_${p}` as const;
+  const label = ROWS.widget[id];
+  const on = !s.widget_hide.includes(p);
+  let stepper = "";
+  if (p === "today" || p === "undated" || p === "toread") {
+    const key = `widget_${p}_limit` as const;
+    const value = prefs[key];
+    const step = (d: number) => `<button type="button" class="btn sm ghost icon" data-wstep="${d}" aria-label="${esc(T.widgetStep(label.name, d))}" ${!on || value + d < 1 || value + d > 20 ? "disabled" : ""}>${d < 0 ? "−" : "+"}</button>`;
+    stepper = `<div class="wlimit" data-wlimit="${key}">${T.widgetMax}<span>${step(-1)}<input type="number" class="num" inputmode="numeric" min="1" max="20" step="1" value="${value}" aria-label="${esc(T.widgetLimit(label.name))}" ${on ? "" : "disabled"}>${step(1)}</span>${T.widgetUnit}</div>`;
+  }
+  return row(id, label, `<div class="wcontrols">${stepper}<button class="tog" role="switch" data-wpart="${p}" aria-checked="${on}" aria-label="${esc(label.name)}"></button></div>`);
+}
+
+/** 更新控件而不重画页面。滑块拖动、数字键入和焦点都不被前一次保存打断。 */
+function syncWidgetControls() {
+  if (!S.settings || !body.querySelector('[data-page="widget"]')) return;
+  const v = widgetDisplay.displayed(S.settings);
+  for (const group of body.querySelectorAll<HTMLElement>("[data-wlimit]")) {
+    const value = v[group.dataset.wlimit as WidgetLimitKey];
+    const input = group.querySelector("input")!;
+    const off = group.parentElement!.querySelector('[data-wpart]')!.getAttribute("aria-checked") !== "true";
+    if (!input.dataset.typing && input.value !== String(value)) input.value = String(value);
+    input.disabled = off;
+    for (const button of group.querySelectorAll("button")) {
+      const n = value + Number(button.dataset.wstep);
+      button.disabled = off || n < 1 || n > 20;
+    }
+  }
+  const width = $<HTMLInputElement>("#w-width");
+  if (width.valueAsNumber !== v.widget_width) width.value = String(v.widget_width);
+  $("#w-pixels").textContent = `${v.widget_width} px`;
+  for (const b of body.querySelectorAll<HTMLElement>("[data-wchoice]")) {
+    b.setAttribute("aria-pressed", String(v[b.dataset.wchoice as WidgetChoice] === b.dataset.v));
+  }
+}
+
+function widgetClick(el: HTMLElement, s: Settings) {
+  const button = el.closest<HTMLElement>("[data-wstep], [data-wchoice], #w-reset");
+  if (!button) return false;
+  if (button.id === "w-reset") widgetDisplay.change(WIDGET_DEFAULTS);
+  else if (button.dataset.wchoice) widgetDisplay.change({ [button.dataset.wchoice]: button.dataset.v });
+  else {
+    const k = button.closest<HTMLElement>("[data-wlimit]")!.dataset.wlimit as WidgetLimitKey;
+    const n = widgetDisplay.displayed(s)[k] + Number(button.dataset.wstep);
+    if (n >= 1 && n <= 20) widgetDisplay.change({ [k]: n });
+  }
+  return true;
+}
+
 async function widgetHtml(s: Settings) {
   const W = ROWS.widget;
   glassOk ??= await api.widgetGlassOk().catch(() => false);
+  const v = widgetDisplay.displayed(s);
+  const choice = (k: WidgetChoice, options: ReadonlyArray<readonly [string, string]>) => row(k, W[k],
+    `<div class="seg" role="group" aria-label="${W[k].name}">${options.map(([value, name]) => `<button data-wchoice="${k}" data-v="${value}" aria-pressed="${v[k] === value}">${name}</button>`).join("")}</div>`);
   return `${head(pageName("widget"), T.hint.widget as string)}
     ${rows(
       row("widget", W.widget, tog("widget", W.widget.name), { local: true }),
@@ -1038,8 +1123,15 @@ async function widgetHtml(s: Settings) {
       row("place", W.place, `<button class="btn sm" id="s-whome">${T.placeBtn}</button>`, { local: true }),
     )}
     ${h5(W.parts.name, { local: true, id: "parts" })}
+    <p class="hint">${T.widgetLimitHint}</p>
+    ${rows(...T.partsList.map(p => widgetPart(s, v, p)))}
+    ${h5(T.widgetDisplay, { local: true })}
     ${rows(
-      ...T.partsList.map(([p, l, sub]) => `<div class="srow" data-row="part_${p}"><div>${l}<small>${sub}</small></div><button class="tog" role="switch" data-wpart="${p}" aria-checked="${!s.widget_hide.includes(p)}" aria-label="${l}"></button></div>`),
+      row("widget_width", W.widget_width, `<div class="wcontrols"><input id="w-width" type="range" class="range" min="280" max="480" step="20" value="${v.widget_width}" aria-label="${W.widget_width.name}"><output id="w-pixels" class="num" for="w-width">${v.widget_width} px</output></div>`),
+      choice("widget_height", T.widgetHeights),
+      choice("widget_font_size", T.widgetSizes),
+      choice("widget_font", T.widgetFonts),
+      row("widget_reset", W.widget_reset, `<button class="btn sm" id="w-reset">${T.widgetReset}</button>`),
     )}`;
 }
 
@@ -1083,7 +1175,7 @@ async function dataHtml() {
   const D = ROWS.data;
   const [info, local] = await Promise.all([api.dataDirInfo().catch(() => null), api.localBackups().catch(() => null)]);
   const trashN = S.trash.reminders.length + S.trash.notes.length + S.trash.otps.length;
-  return `${head(portable ? "数据 · 便携试用版" : pageName("data"), portable ? "仅本地使用，数据保存在程序旁边。退出后请等待进程结束，再安全弹出 U 盘。" : T.hint.data as string)}
+  return `${head(portable ? "数据 · 便携版" : pageName("data"), portable ? "仅本地使用，数据保存在程序旁边。退出后请等待进程结束，再安全弹出 U 盘。" : T.hint.data as string)}
     ${portable ? note("warn", "triangle-alert", "请另存一份备份", "文件夹未整库加密，含笔记、验证码和可能保存的 AI 密钥。拔盘前请先保存修改并退出。") : ""}
     ${info?.notice ? note(/没搬成/.test(info.notice) ? "err" : "ok", /没搬成/.test(info.notice) ? "circle-alert" : "circle-check", "", esc(info.notice)) : ""}
     ${rows(
@@ -1457,6 +1549,7 @@ body.addEventListener("click", async (e) => {
   if (portable && el.closest("#s-portable-exit")) return void api.portableExit();
   const hit = el.closest<HTMLElement>("[data-hit]");
   if (hit) return goHit(Number(hit.dataset.hit));
+  if (widgetClick(el, s)) return;
   // 通用 → 窗口：主窗口恢复默认大小、快捷框放回原位
   if (el.closest("#main-reset")) {
     await api.mainReset();
@@ -1493,6 +1586,7 @@ body.addEventListener("click", async (e) => {
     const on = part.getAttribute("aria-checked") !== "true";
     part.setAttribute("aria-checked", String(on));
     s.widget_hide = on ? s.widget_hide.filter((x) => x !== p) : [...s.widget_hide, p];
+    syncWidgetControls();
     if (await saveSettings()) toast(T.saved);
     return;
   }
@@ -1590,15 +1684,31 @@ body.addEventListener("click", async (e) => {
   }
 });
 
-body.addEventListener("input", (e) => syncInput(e.target as HTMLElement));
+body.addEventListener("input", (e) => {
+  const el = e.target as HTMLInputElement;
+  if (el.id === "w-width") widgetDisplay.change({ widget_width: el.valueAsNumber });
+  else if (el.closest("[data-wlimit]")) el.dataset.typing = "1";
+  else syncInput(el);
+});
 
 body.addEventListener("change", async (e) => {
   const el = e.target as HTMLInputElement | HTMLSelectElement;
+  const group = el.closest<HTMLElement>("[data-wlimit]");
+  if (group && S.settings) {
+    delete el.dataset.typing;
+    const key = group.dataset.wlimit as WidgetLimitKey;
+    const value = parseWidgetLimit(el.value);
+    const previous = widgetDisplay.displayed(S.settings)[key];
+    el.value = String(value ?? previous);
+    if (value === null) toast(T.widgetLimitError);
+    else if (value !== previous) widgetDisplay.change({ [key]: value });
+    return;
+  }
   // 提醒分类的提示音：换了就响一下给你听
   if (el.matches("[data-tsound]")) {
     const id = el.closest<HTMLElement>("[data-tid]")!.dataset.tid!;
-    await saveCats("tag", tagList().map((t) => (t.id === id ? { ...t, sound: el.value || undefined } : t)));
-    if (el.value) trySound(el.value);
+    const saved = await saveCats("tag", tagList().map((t) => (t.id === id ? { ...t, sound: el.value || undefined } : t)));
+    if (saved && el.value) trySound(el.value);
     return;
   }
   const k = el.dataset.set as keyof Settings | undefined;
@@ -1613,6 +1723,16 @@ body.addEventListener("change", async (e) => {
 body.addEventListener("keydown", (e) => {
   const el = e.target as HTMLElement;
   if (e.isComposing) return;
+  if (el instanceof HTMLInputElement && el.closest("[data-wlimit]") && (e.key === "Enter" || e.key === "Escape")) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape" && S.settings) {
+      const key = el.closest<HTMLElement>("[data-wlimit]")!.dataset.wlimit as WidgetLimitKey;
+      el.value = String(widgetDisplay.displayed(S.settings)[key]);
+    }
+    el.blur();
+    return;
+  }
   if (el.matches("[data-tname]")) {
     if (e.key === "Enter") void renameCat(el as HTMLInputElement);
     else if (e.key === "Escape") {
@@ -1642,6 +1762,11 @@ body.addEventListener("keydown", (e) => {
 // 改名字时点到别处：照样存
 body.addEventListener("focusout", (e) => {
   const el = e.target as HTMLElement;
+  if (el.dataset.typing && el.closest("[data-wlimit]")) {
+    // 改完又回到原值时不会有 change 事件。
+    delete el.dataset.typing;
+    syncWidgetControls();
+  }
   if (el.matches("[data-tname]") && el.isConnected) void renameCat(el as HTMLInputElement);
 });
 
@@ -1657,6 +1782,7 @@ export function settingsOnSync(before: SyncStatus["state"] | undefined, now: Syn
 export function settingsOnChange(widgetFlip: boolean) {
   if (S.view !== "settings" || query) return;
   if (widgetFlip && S.setSec === "widget") return void renderSettings();
+  if (S.setSec === "widget") return syncWidgetControls();
   // 正在改分类名字时不重画，免得打断输入
   if (!catEdit && !catAdding) renderCats();
 }

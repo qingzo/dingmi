@@ -474,7 +474,7 @@ fn blocked(cmd: &str) -> Option<&'static str> {
                     | "everything_disable"
             ))
     {
-        return Some("便携试用版仅使用本地数据，不能更改此项。");
+        return Some("便携版仅使用本地数据，不能更改此项。");
     }
     None
 }

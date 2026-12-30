@@ -1,7 +1,7 @@
 // 手机版的同步：和电脑端一样从服务器拉记录、推本机改过的，规则见同步方案第 14 节。
 // 拉到的密文原样存进 IndexedDB（没网时也能看），打开时解开放进内存；手机上改的先进待上传队列。
 import { fromB64, open, recordAad, seal, toB64 } from "./crypto";
-import { Clock, nowSec, uuidv7, type Payload, type SNote } from "./model";
+import { Clock, nowSec, uuidv7, type Payload } from "./model";
 
 interface Stored {
   uid: string;
@@ -45,16 +45,18 @@ async function all(store: string): Promise<Stored[]> {
   return req((await idb()).transaction(store).objectStore(store).getAll());
 }
 
-async function write(ops: { store: string; put?: Stored; del?: string }[]) {
-  if (!ops.length) return;
+// 比对版本和改记录放在同一个事务里。save 的数据可能已经入库，内存还没收到 oncomplete。
+function get(store: IDBObjectStore, uid: string, use: (s: Stored | undefined) => void) {
+  const r = store.get(uid);
+  r.onsuccess = () => use(r.result);
+}
+
+async function write(run: (items: IDBObjectStore, pending: IDBObjectStore) => void) {
   const t = (await idb()).transaction(["items", "pending"], "readwrite");
-  for (const o of ops) {
-    if (o.put) t.objectStore(o.store).put(o.put);
-    if (o.del) t.objectStore(o.store).delete(o.del);
-  }
   await new Promise<void>((resolve, reject) => {
     t.oncomplete = () => resolve();
-    t.onerror = () => reject(t.error);
+    t.onerror = t.onabort = () => reject(t.error ?? new Error("手机上的修改没能保存，请稍后重试"));
+    run(t.objectStore("items"), t.objectStore("pending"));
   });
 }
 
@@ -119,11 +121,13 @@ export class Engine {
   ) {}
 
   private decrypt(s: Stored): Payload | null {
-    const plain = open(this.key, recordAad(s.uid, s.ver), fromB64(s.blob));
-    if (!plain) return null;
     try {
+      const plain = open(this.key, recordAad(s.uid, s.ver), fromB64(s.blob));
+      if (!plain) return null;
       const p = JSON.parse(new TextDecoder().decode(plain)) as Payload;
-      return p?.d?.uid === s.uid ? p : null;
+      if (p?.d?.uid !== s.uid) return null;
+      if (p.k === "note" && (typeof p.d.title !== "string" || typeof p.d.body !== "string")) return null;
+      return p;
     } catch {
       return null;
     }
@@ -147,17 +151,26 @@ export class Engine {
     return r;
   }
 
-  /** 改一条（新建、修改、删除都是这个）：给新版本号，加密存好，排进待上传 */
-  async save(p: Payload) {
+  private encrypt(p: Payload): Stored {
     const uid = p.d.uid;
     const ver = this.clock.next();
     const blob = toB64(seal(this.key, recordAad(uid, ver), new TextEncoder().encode(JSON.stringify(p))));
-    const s = { uid, ver, blob };
-    await write([
-      { store: "items", put: s },
-      { store: "pending", put: s },
-    ]);
-    this.items.set(uid, { ver, p });
+    return { uid, ver, blob };
+  }
+
+  /** 改一条（新建、修改、删除都是这个）：给新版本号，加密存好，排进待上传 */
+  async save(p: Payload) {
+    const uid = p.d.uid;
+    let s!: Stored;
+    await write((items, pending) => {
+      get(items, uid, (current) => {
+        if (current) this.clock.observe(current.ver);
+        s = this.encrypt(p);
+        items.put(s);
+        pending.put(s);
+      });
+    });
+    this.items.set(uid, { ver: s.ver, p });
     this.pending.add(uid);
     this.onChange();
     void this.sync();
@@ -177,8 +190,10 @@ export class Engine {
           this.again = false;
           const rejected = await this.push();
           await this.pull(rejected);
-          // 被服务器拒了的（别处有更新的版本）：拉完已经合并好，冲突的笔记也另存了副本
-          if (rejected.size) await this.dropPending([...rejected]);
+          // 旧服务器写入失败也会回 ok:false。原版本还在就留给下次重试，不能原地反复推。
+          const left = await all("pending");
+          if (left.length && (!this.again || left.some((s) => rejected.get(s.uid) === s.ver)))
+            throw new Error("还有修改没能传上去，同步未完成，请稍后重试");
         } while (this.again);
         this.status = "ok";
         this.error = "";
@@ -195,14 +210,26 @@ export class Engine {
     return this.busy;
   }
 
-  private async dropPending(uids: string[]) {
-    await write(uids.map((del) => ({ store: "pending", del })));
-    uids.forEach((u) => this.pending.delete(u));
+  private async acknowledge(sent: Stored[]) {
+    if (!sent.length) return;
+    const done: Stored[] = [];
+    await write((_, pending) => {
+      for (const s of sent) {
+        get(pending, s.uid, (current) => {
+          if (current?.ver !== s.ver) return;
+          pending.delete(s.uid);
+          done.push(s);
+        });
+      }
+    });
+    for (const s of done) {
+      if (this.items.get(s.uid)?.ver === s.ver) this.pending.delete(s.uid);
+    }
   }
 
-  /** 把待上传的推上去，返回被服务器拒了的 uid */
-  private async push(): Promise<Set<string>> {
-    const rejected = new Set<string>();
+  /** 把待上传的推上去，返回被服务器拒了的 uid 和当时发出的版本 */
+  private async push(): Promise<Map<string, string>> {
+    const rejected = new Map<string, string>();
     const list = await all("pending");
     for (let i = 0; i < list.length; ) {
       const batch: Stored[] = [];
@@ -217,62 +244,105 @@ export class Engine {
         body: JSON.stringify({ items: batch }),
       });
       const { acks } = (await r.json()) as { acks: { uid: string; ok: boolean }[] };
-      const done: string[] = [];
-      for (const a of acks) {
-        const sent = batch.find((b) => b.uid === a.uid);
-        // 推的时候又改过的，留着下次推
-        if (sent && this.items.get(a.uid)?.ver !== sent.ver) continue;
-        if (a.ok) done.push(a.uid);
-        else rejected.add(a.uid);
+      const results = new Map(acks.map((a) => [a.uid, a.ok]));
+      const done: Stored[] = [];
+      for (const sent of batch) {
+        const ok = results.get(sent.uid);
+        if (acks.length !== batch.length || typeof ok !== "boolean") throw new Error("服务器确认不完整，请稍后重试");
+        if (ok) done.push(sent);
+        else rejected.set(sent.uid, sent.ver);
       }
-      await this.dropPending(done);
+      await this.acknowledge(done);
     }
     return rejected;
   }
 
-  private async pull(rejected: Set<string>) {
+  private conflictCopy(old: Payload, incoming: Payload): Payload | null {
+    if (old.k !== "note" || incoming.k !== "note" || old.d.deleted_at) return null;
+    const n = old.d;
+    if (n.title === incoming.d.title && n.body === incoming.d.body) return null;
+    const now = nowSec();
+    return { k: "note", d: { ...n, uid: uuidv7(), title: `${n.title}（冲突副本）`, created_at: now, updated_at: now } };
+  }
+
+  /** 一页里的远端记录、冲突副本和待传队列一起提交。拉取途中又编辑过的，留到推过新版本再合并。 */
+  private async merge(rows: Remote[], rejected: Map<string, string>): Promise<boolean> {
+    if (!rows.length) return true;
+    const changes: { s: Stored; p: Payload; queued: boolean }[] = [];
+    let complete = true;
+    await write((items, pending) => {
+      for (const { uid, ver, blob } of rows) {
+        get(items, uid, (local) => {
+          if (local && local.ver >= ver) return;
+          const s = { uid, ver, blob };
+          const p = this.decrypt(s);
+          if (!p) {
+            if (rejected.has(uid)) complete = false;
+            return;
+          }
+          this.clock.observe(ver);
+          get(pending, uid, (dirty) => {
+            if (dirty) {
+              if (dirty.ver !== rejected.get(uid) || dirty.ver !== local?.ver) {
+                complete = false;
+                return;
+              }
+              const old = this.decrypt(dirty);
+              if (!old || old.k !== p.k) {
+                complete = false;
+                return;
+              }
+              const copy = this.conflictCopy(old, p);
+              if (copy) {
+                const saved = this.encrypt(copy);
+                items.put(saved);
+                pending.put(saved);
+                changes.push({ s: saved, p: copy, queued: true });
+              }
+              pending.delete(uid);
+            }
+            items.put(s);
+            changes.push({ s, p, queued: false });
+          });
+        });
+      }
+    });
+    for (const { s, p, queued } of changes) {
+      this.items.set(s.uid, { ver: s.ver, p });
+      if (queued) {
+        this.pending.add(s.uid);
+        this.again = true;
+      } else this.pending.delete(s.uid);
+    }
+    if (changes.length) this.onChange();
+    return complete;
+  }
+
+  private async pull(rejected: Map<string, string>) {
     let since = Number(ls.get("since") ?? 0);
-    let changed = false;
     for (;;) {
       const r = await this.api(`/m/api/pull?since=${since}`);
       const { items, more, epoch } = (await r.json()) as { items: Remote[]; more: boolean; epoch?: string };
       // 服务器拿旧备份恢复过（epoch 变了）：这里记的拉取位置比服务器上的还靠后，从头拉一遍
       if (epoch) {
         const seen = ls.get("epoch");
-        ls.set("epoch", epoch);
         if (seen && seen !== epoch && since > 0) {
+          // 先确保存下了 0，再记新 epoch。即使下一次请求中断，重开后也会从头拉。
+          ls.set("since", "0");
+          if (ls.get("since") !== "0") throw new Error("无法重置同步位置，请稍后重试");
+          ls.set("epoch", epoch);
           since = 0;
           continue;
         }
+        ls.set("epoch", epoch);
       }
-      const ops: { store: string; put?: Stored; del?: string }[] = [];
-      const copies: SNote[] = [];
-      for (const it of items) {
-        since = Math.max(since, it.seq);
-        const local = this.items.get(it.uid);
-        if (local && local.ver >= it.ver) continue;
-        const p = this.decrypt(it);
-        if (!p) continue;
-        this.clock.observe(it.ver);
-        // 手机上也改过这条笔记、还没推上去：先把手机上的另存一份，免得丢了
-        if (local && (this.pending.has(it.uid) || rejected.has(it.uid))) {
-          if (local.p.k === "note" && p.k === "note" && !local.p.d.deleted_at && (local.p.d.title !== p.d.title || local.p.d.body !== p.d.body))
-            copies.push(local.p.d);
-          this.pending.delete(it.uid);
-          ops.push({ store: "pending", del: it.uid });
-        }
-        this.items.set(it.uid, { ver: it.ver, p });
-        ops.push({ store: "items", put: { uid: it.uid, ver: it.ver, blob: it.blob } });
-        changed = true;
-      }
-      await write(ops);
+      // 有并发修改或被拒版本解不开，不能越过这页，否则下次再被拒时拉不到对应内容。
+      if (!(await this.merge(items, rejected))) return;
+      const start = since;
+      for (const it of items) since = Math.max(since, it.seq);
+      if (more && since === start) throw new Error("同步位置没有前进，请稍后重试");
       ls.set("since", String(since));
-      for (const n of copies) {
-        const now = nowSec();
-        await this.save({ k: "note", d: { ...n, uid: uuidv7(), title: `${n.title}（冲突副本）`, created_at: now, updated_at: now } });
-      }
       if (!more) break;
     }
-    if (changed) this.onChange();
   }
 }

@@ -123,9 +123,33 @@ pub struct Status {
     pub folder: Option<String>,
     pub device: Option<String>,
     pub error: Option<String>,
+    /// 读成功不代表写成功。只为当前目标保留上传结果，断网时优先显示连接错误。
+    #[serde(skip)]
+    upload_error: Option<String>,
     pub last_online: Option<String>,
     /// 设备名输入框的默认值
     pub default_name: String,
+}
+
+impl Status {
+    fn matches_target(&self, kind: &str, place: &str) -> bool {
+        self.kind == kind && self.folder.as_deref().or(self.server.as_deref()) == Some(place)
+    }
+
+    fn connection_error(&mut self, state: &str, target: Option<(&str, &str)>, error: Option<String>) -> Option<String> {
+        if !target.is_some_and(|(kind, place)| self.matches_target(kind, place)) {
+            self.upload_error = None;
+        }
+        if state == "online" { error.or_else(|| self.upload_error.clone()) } else { error }
+    }
+
+    fn set_upload_error(&mut self, kind: &str, place: &str, error: Option<String>) -> bool {
+        if !self.matches_target(kind, place) { return false; }
+        self.upload_error = error;
+        if self.state != "online" || self.error == self.upload_error { return false; }
+        self.error = self.upload_error.clone();
+        true
+    }
 }
 
 pub struct SyncState {
@@ -205,6 +229,7 @@ fn publish_as(app: &AppHandle, state: &str, shown: Option<(&str, String, String)
     let fresh = db::kv_get(&st.db.lock().unwrap(), FRESH_KEY).is_some();
     let snapshot = {
         let mut s = st.sync.status.lock().unwrap();
+        let error = s.connection_error(state, shown.as_ref().map(|(kind, place, _)| (*kind, place.as_str())), error);
         // 状态或出错原因变了才记日志：网盘文件夹每 10 秒看一遍、连不上服务器时每分钟重连一次，不能每次都记；
         // 「正在连」不记，连上了、连不上了才记。服务器地址、文件夹位置不记
         static LOGGED: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
@@ -1764,10 +1789,14 @@ pub fn start_pusher(app: AppHandle) {
                 continue;
             }
             let pushed = match (&folder_cfg, &server_cfg) {
-                (Some(fc), _) => push_folder(&app, fc).await,
+                (Some(fc), _) => {
+                    let r = push_folder(&app, fc).await;
+                    push_error(&app, "folder", &fc.dir, r.as_ref().err().cloned());
+                    r
+                }
                 (None, Some(c)) => {
                     let r = push_now(&app, c).await;
-                    push_error(&app, c, r.as_ref().err().cloned());
+                    push_error(&app, "server", &format!("{}:{}", c.host, c.port), r.as_ref().err().cloned());
                     r
                 }
                 _ => continue,
@@ -1780,17 +1809,16 @@ pub fn start_pusher(app: AppHandle) {
     });
 }
 
-/// 连着服务器、但上传被拒了（比如管理员设的容量上限满了，需求-0.4 第 15.4 节）：状态还是「连上了」，
-/// 把原因挂在上面，标题栏和设置里能看到；传上去了就清掉
-fn push_error(app: &AppHandle, cfg: &Config, error: Option<String>) {
-    let changed = {
-        let st = app.state::<AppState>();
-        let s = st.sync.status.lock().unwrap();
-        s.state == "online" && s.error != error
+/// 只更新当前目标的上传状态，不让上一条连接迟到的回执改变新连接的状态。
+fn push_error(app: &AppHandle, kind: &str, place: &str, error: Option<String>) {
+    let st = app.state::<AppState>();
+    let snapshot = {
+        let mut s = st.sync.status.lock().unwrap();
+        if !s.set_upload_error(kind, place, error) { return; }
+        s.clone()
     };
-    if changed {
-        publish(app, "online", Some(cfg), error);
-    }
+    let _ = app.emit("sync-status", snapshot);
+    crate::update_tray(app);
 }
 
 /// 同步进行中检查更新发现版本太旧：等到这时候就停下，回到上面的循环开头
@@ -1922,6 +1950,20 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_poll_does_not_hide_an_upload_failure() {
+        let mut s = Status { state: "online".into(), kind: "folder".into(), folder: Some("local".into()), ..Default::default() };
+        let target = Some(("folder", "local"));
+        assert!(s.set_upload_error("folder", "local", Some("读取失败".into())));
+        assert_eq!(s.connection_error("online", target, None).as_deref(), Some("读取失败"));
+        assert_eq!(s.connection_error("offline", target, Some("缺盘".into())).as_deref(), Some("缺盘"));
+        assert!(!s.set_upload_error("folder", "old", None));
+        assert!(s.set_upload_error("folder", "local", None));
+        assert!(s.connection_error("online", target, None).is_none());
+        assert!(s.set_upload_error("folder", "local", Some("读失败".into())));
+        assert!(s.connection_error("online", Some(("server", "new")), None).is_none());
+    }
 
     /// 地址是域名（叮咪同步）只走 wss://域名/sync；IP（自建服务器）照旧直连
     #[test]

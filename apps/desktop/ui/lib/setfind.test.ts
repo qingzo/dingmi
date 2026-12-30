@@ -70,6 +70,18 @@ describe("搜设置", () => {
     expect(top("剪贴板")).toContain("general/flash_selection");
   });
 
+  it("桌面组件可以直接跳到各列表、尺寸和文字设置", () => {
+    expect(top("条数")).toEqual(expect.arrayContaining(["widget/part_today", "widget/part_undated", "widget/part_toread"]));
+    expect(top("没定时间")[0]).toBe("widget/part_undated");
+    expect(top("待办数量")[0]).toBe("widget/part_undated");
+    expect(top("宽度")[0]).toBe("widget/widget_width");
+    expect(top("高度")[0]).toBe("widget/widget_height");
+    expect(top("字号")).toContain("widget/widget_font_size");
+    expect(top("组件字号")[0]).toBe("widget/widget_font_size");
+    expect(top("组件字体")[0]).toBe("widget/widget_font");
+    expect(top("恢复默认显示")[0]).toBe("widget/widget_reset");
+  });
+
   it("隔得太开不算，什么都没打不出结果", () => {
     expect(matchRow({ page: "p", id: "x", name: "开一二三四五六七八启" }, "开启")).toBeNull();
     expect(findRows("   ", ALL)).toEqual([]);

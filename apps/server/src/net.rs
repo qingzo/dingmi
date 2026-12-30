@@ -187,6 +187,8 @@ pub enum Reject {
 /// 附件接着传对不上（见 Server::file_put）时回的话：电脑这一轮同步出错，下一轮从头传这个附件
 pub const FILE_RESTART: &str = "附件要从头传";
 
+pub(crate) const PUSH_FAILED: &str = "服务器没能保存这批记录，请稍后再试";
+
 /// 协议 5 起才有的：说得清的拒绝原因（Msg::Refused、Welcome.refused）
 const REFUSED_SINCE: u32 = 5;
 
@@ -991,7 +993,8 @@ impl Server {
             }
             Msg::Push { items } => match self.push_records(space, me, items) {
                 Ok(acks) => Msg::Acks { acks },
-                Err(_) => full(),
+                Err(Reject::Quota) => full(),
+                Err(_) => self.err(PUSH_FAILED),
             },
             Msg::Pull { since } => {
                 let (items, more) = self.pull_records(space, since);
@@ -1027,8 +1030,8 @@ impl Server {
         }
         let rows: Vec<(&str, &str, Option<&[u8]>)> =
             items.iter().zip(&blobs).map(|(it, b)| (it.uid.as_str(), it.ver.as_str(), b.as_deref())).collect();
-        // 一整批一个事务；存的时候出错就整批都算没存上，电脑下次再传
-        let oks = self.store.push_items(space, &rows).unwrap_or_else(|_| vec![false; items.len()]);
+        // 事务失败要让客户端整批重试；回 ok=false 会被当成版本冲突。
+        let oks = self.store.push_items(space, &rows).map_err(|_| Reject::Server)?;
         let stored = oks.iter().any(|ok| *ok);
         let acks: Vec<Ack> = items.into_iter().zip(oks).map(|(it, ok)| Ack { uid: it.uid, ok }).collect();
         if stored {
@@ -1528,6 +1531,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn push_write_failure_is_retryable() {
+        let (server, addr, dir) = start("push-failure").await;
+        let spub = server_public(&server);
+        let (dev, _) = generate_keypair().unwrap();
+        let (mut conn, _) = dial(addr, &dev, &spub, Some(invite(&server, "2999-01-01 00:00:00"))).await.unwrap();
+        let Msg::PhoneAdded { token, .. } = ask(&mut conn, Msg::PhoneAdd { name: "iPhone".into() }).await else { panic!() };
+        let space = server.store.latest_space().unwrap();
+        let mut news = server.subscribe(&space);
+        let items = vec![record("r1", "0002", b"one"), record("r2", "0002", b"two")];
+        let body = serde_json::json!({ "items": &items }).to_string();
+        let req = format!(
+            "POST /m/api/push HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+
+        // 第二条写入时出错，第一条也要回滚。两端都不能收到逐条确认或数据库错误详情。
+        server.store.c().execute_batch(
+            "CREATE TEMP TRIGGER fail_push BEFORE INSERT ON items WHEN NEW.uid='r2'
+             BEGIN SELECT RAISE(ABORT, 'private-db-detail'); END;",
+        ).unwrap();
+        assert_eq!(ask(&mut conn, Msg::Push { items }).await, Msg::Error { msg: PUSH_FAILED.into() });
+        let out = https(addr, &dir, &req, body.as_bytes()).await;
+        assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+        assert_eq!(out.split_once("\r\n\r\n").unwrap().1, PUSH_FAILED);
+        assert!(server.pull_records(&space, 0).0.is_empty());
+        assert!(matches!(news.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+
+        // 恢复后原样重试可以成功，之后再传旧版才是版本冲突。
+        server.store.c().execute_batch("DROP TRIGGER fail_push").unwrap();
+        let out = https(addr, &dir, &req, body.as_bytes()).await;
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        let v: serde_json::Value = serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v["acks"], serde_json::json!([{ "uid": "r1", "ok": true }, { "uid": "r2", "ok": true }]));
+        assert!(matches!(news.try_recv(), Ok(News::Records(_))));
+        let old = Msg::Push { items: vec![record("r1", "0001", b"old")] };
+        assert_eq!(ask(&mut conn, old).await, Msg::Acks { acks: vec![Ack { uid: "r1".into(), ok: false }] });
+        assert_eq!(server.pull_records(&space, 0).0.len(), 2);
+    }
+
+    #[tokio::test]
     async fn records_sync_between_devices() {
         let (server, addr, _) = start("records").await;
         let spub = server_public(&server);
@@ -1605,6 +1648,8 @@ mod tests {
         assert!(!admin::fits(&server.store, &space, 1), "已经超了");
         assert!(admin::fits_records(&server.store, &space, 4), "文字有 5% 的余量");
         assert!(!admin::fits_records(&server.store, &space, 1000), "超出 5% 就不收了（作者定：满了要升级或者删内容）");
+        let push = Msg::Push { items: vec![record("r3", "0001", &[3u8; 100])] };
+        assert!(matches!(ask(&mut conn, push).await, Msg::Refused { code, .. } if code == refuse::FULL));
         let put = Msg::FilePut { uid: "abc1".into(), offset: 0, data: STANDARD.encode([0u8; 200]), done: true };
         assert!(matches!(ask(&mut conn, put.clone()).await,
             Msg::Refused { code, msg } if code == refuse::FULL && msg.contains("空间满了") && msg.contains("暂时只在这台电脑上")));
@@ -1635,6 +1680,9 @@ mod tests {
             .to_string();
         let out = https(addr, &dir, &req("POST", "/m/api/push", items.len()), items.as_bytes()).await;
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        let extra = serde_json::json!({ "items": [record("n2", "1", &[4u8; 200])] }).to_string();
+        let out = https(addr, &dir, &req("POST", "/m/api/push", extra.len()), extra.as_bytes()).await;
+        assert!(out.starts_with("HTTP/1.1 507") && out.contains("空间满了"), "{out}");
         let out = https(addr, &dir, &req("POST", "/m/api/file/abc9", 300), &[5u8; 300]).await;
         assert!(out.starts_with("HTTP/1.1 507") && out.contains("空间满了"), "{out}");
         admin::set_quota(&server.store, &space, None).unwrap();

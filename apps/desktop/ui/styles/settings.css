@@ -131,6 +131,19 @@ h5.flash { color: var(--accent-ink); }
 
 .spage > [data-row="obsidian"] { margin-top: 12px; }
 
+/* 桌面组件：条数和显隐一起靠右，窄窗口一起换到下一行。 */
+.wcontrols, .wlimit, .wlimit > span { display: inline-flex; align-items: center; }
+.wcontrols { margin-left: auto; gap: 12px; max-width: 100%; }
+.wcontrols output { min-width: 48px; text-align: right; white-space: nowrap; }
+.wcontrols .range { flex-shrink: 1; min-width: 0; }
+.wlimit { gap: 6px; color: var(--ink-2); font-size: calc(12px * var(--fs)); }
+.wlimit > span { padding: 1px; border: 1px solid var(--line-2); border-radius: var(--r-md); background: var(--surf); }
+.wlimit .btn { font-size: calc(16px * var(--fs)); }
+.wlimit input { width: 36px; height: 26px; padding: 0; border: 0; border-radius: var(--r-xs); background: var(--surf-2); text-align: center; color: var(--ink); font-size: calc(13px * var(--fs)); }
+.wlimit input:disabled { opacity: .5; }
+.wlimit input::-webkit-inner-spin-button, .wlimit input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.spage[data-page="widget"] .seg { margin-left: auto; max-width: 100%; flex-wrap: wrap; }
+
 /* AI：测试结果的小条 */
 #ai-msg:empty { display: none; }
 #ai-msg { margin-top: 10px; }

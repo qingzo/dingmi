@@ -8,8 +8,9 @@ use super::shrink;
 use crate::{clock, db};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use dingmi_sync::{refuse, Msg, Record, INBOX_CHUNK};
+use dingmi_sync::{refuse, Msg, Record, INBOX_CHUNK, MAX_MSG};
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -124,6 +125,36 @@ fn prepare(mime: &str, bytes: Vec<u8>, limits: &Limits) -> Send {
     }
 }
 
+/// 除 Push 外还要让单条记录能被 Records 拉回，给 more、seq 及消息外层留足空间。
+const PUSH_BUDGET: usize = MAX_MSG - 128;
+
+/// 每次只确认对应版本，避免发送过程中用户的新修改被清掉。
+async fn send_batch(
+    db: &Mutex<Connection>, conn: &mut Conn, batch: Vec<(&records::Dirty, Record)>, skipped: &mut HashSet<String>,
+) -> Result<usize, String> {
+    let (sent, items): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+    let Msg::Acks { acks } = ask(conn, &Msg::Push { items }).await? else {
+        return Err("服务器没有返回同步回执".into());
+    };
+    if acks.len() != sent.len() || acks.iter().zip(&sent).any(|(a, d)| a.uid != d.uid) {
+        return Err("服务器返回的同步回执与本批记录不一致".into());
+    }
+    let c = db.lock().unwrap();
+    let tx = c.unchecked_transaction().map_err(err)?;
+    let mut confirmed = 0;
+    for (d, ack) in sent.iter().zip(&acks) {
+        if ack.ok {
+            records::clear_dirty(&tx, d.table, &d.uid, &d.ver).map_err(err)?;
+            confirmed += 1;
+        } else {
+            // 已有更新版本时等接收任务合并，旧服务器写入失败也会返回 false，均不能清除 dirty。
+            skipped.insert(d.uid.clone());
+        }
+    }
+    tx.commit().map_err(err)?;
+    Ok(confirmed)
+}
+
 /// 上传本机改过的记录（图片先传原图）。`files` 是 false（已经知道空间满了）时不传附件；
 /// 传的时候服务器说满了也一样：附件先留在这台电脑上（还是「没传」），文字照常推，等空间腾出来再传。
 /// `limits` 是叮咪同步套餐的单个图片 / 附件大小（32.1 第 5 条）：图片超了压一份小的传；文件超了（图片压不下来）不传原文件，
@@ -138,18 +169,18 @@ pub async fn push_with(
 ) -> Result<Pushed, String> {
     let mut total = 0;
     let mut held_any = !files;
+    let mut skipped = HashSet::new();
+    let mut unreadable = 0usize;
+    let mut oversized = 0usize;
     // 以前太大没传的，现在放得下了（换了大套餐）：清掉记号，这一趟跟着传
     records::unmark_fitting(&db.lock().unwrap(), limits).map_err(err)?;
     loop {
-        let batch = {
-            let c = db.lock().unwrap();
-            if files { records::dirty(&c, 100) } else { records::dirty_without_files(&c, 100) }.map_err(err)?
-        };
+        let batch = records::dirty_excluding(&db.lock().unwrap(), 100, files, &skipped).map_err(err)?;
         if batch.is_empty() {
             break;
         }
-        // 这一批里没传上原文件的附件：它的记录也先不推（不然别的电脑收到记录却下载不到）
-        let mut held = std::collections::HashSet::new();
+        let mut sending = Vec::new();
+        let mut bytes_used = 0;
         for d in &batch {
             if let Payload::Attachment(a) = &d.payload {
                 if a.purged {
@@ -157,7 +188,7 @@ pub async fn push_with(
                 } else if a.only_on.is_some() {
                     // 原文件不传（太大，只在那台设备上）：只推记录
                 } else if !files {
-                    held.insert(a.uid.clone());
+                    continue;
                 } else if let Ok(bytes) = std::fs::read(db::attachment_dir(data_dir).join(&a.file)) {
                     let up = match prepare(&a.mime, bytes, limits) {
                         Send::Bytes(b) => upload_file(conn, key, &a.uid, &b).await?,
@@ -168,49 +199,52 @@ pub async fn push_with(
                         Upload::Full => {
                             files = false;
                             held_any = true;
-                            held.insert(a.uid.clone());
+                            continue;
                         }
                         // 太大：记下只在这台电脑上（改了版本），这一批先不推它，下一轮带着记号推记录
                         Upload::TooBig => {
                             records::mark_only_here(&db.lock().unwrap(), &a.uid, &limits.me).map_err(err)?;
-                            held.insert(a.uid.clone());
+                            continue;
                         }
                     }
+                } else if records::has_local_file(&db.lock().unwrap(), &a.uid).map_err(err)? {
+                    // 文件正在被占用或暂时不可读。不要把“已上传元数据”当作“已上传原件”。
+                    skipped.insert(d.uid.clone());
+                    unreadable += 1;
+                    continue;
                 }
             }
-        }
-        let batch: Vec<_> = batch.into_iter().filter(|d| !held.contains(&d.uid)).collect();
-        if batch.is_empty() {
-            // 全是传不上去的附件：换成不带附件的接着取
-            continue;
-        }
-        let items = batch
-            .iter()
-            .map(|d| {
-                let json = serde_json::to_vec(&d.payload).map_err(err)?;
-                let blob = crypto::seal_with(key, &record_aad(&d.uid, &d.ver), &json);
-                Ok(Record { uid: d.uid.clone(), ver: d.ver.clone(), seq: 0, blob: STANDARD.encode(blob) })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let Msg::Acks { acks } = ask(conn, &Msg::Push { items }).await? else {
-            return Err("服务器回的内容不对".into());
-        };
-        let mut ok = 0;
-        {
-            let c = db.lock().unwrap();
-            for (d, a) in batch.iter().zip(&acks) {
-                if a.ok && a.uid == d.uid {
-                    records::clear_dirty(&c, d.table, &d.uid, &d.ver).map_err(err)?;
-                    ok += 1;
-                }
+            let json = serde_json::to_vec(&d.payload).map_err(err)?;
+            let mut item = Record { uid: d.uid.clone(), ver: d.ver.clone(), seq: 0, blob: String::new() };
+            // Base64 不需要 JSON 转义。先排除仅正文就放不下的记录，避免无意义的大块分配。
+            let overhead = serde_json::to_vec(&item).map_err(err)?.len();
+            if json.len().div_ceil(3) * 4 + overhead > PUSH_BUDGET {
+                skipped.insert(d.uid.clone());
+                oversized += 1;
+                continue;
             }
+            item.blob = STANDARD.encode(crypto::seal_with(key, &record_aad(&d.uid, &d.ver), &json));
+            let size = overhead + item.blob.len();
+            if size > PUSH_BUDGET {
+                skipped.insert(d.uid.clone());
+                oversized += 1;
+                continue;
+            }
+            if !sending.is_empty() && bytes_used + 1 + size > PUSH_BUDGET {
+                total += send_batch(db, conn, std::mem::take(&mut sending), &mut skipped).await?;
+                bytes_used = 0;
+            }
+            bytes_used += usize::from(!sending.is_empty()) + size;
+            sending.push((d, item));
         }
-        total += ok;
-        // 有被拒的（服务器上已经有更新的版本）就先停，等拉取到那个更新的版本时自然解决，免得原地打转
-        if ok < batch.len() {
-            break;
+        if !sending.is_empty() {
+            total += send_batch(db, conn, sending, &mut skipped).await?;
         }
     }
+    let mut problems = Vec::new();
+    if unreadable > 0 { problems.push(format!("{unreadable} 个本地附件暂时读不到，请检查文件或解除占用，稍后会重试")); }
+    if oversized > 0 { problems.push(format!("{oversized} 条记录过大，仍保留在本机，请缩短或拆分后再同步")); }
+    if !problems.is_empty() { return Err(problems.join("。")); }
     let c = db.lock().unwrap();
     let held = if held_any { records::held_files(&c).map_err(err)? } else { 0 };
     let only_here = records::only_here(&c, &limits.me).map_err(err)?;
@@ -487,6 +521,74 @@ pub(crate) mod tests {
         assert!(!dir.join("escaped.exe").exists());
         write_attachment(&dir, "u1.png", b"png").unwrap();
         assert!(db::from_web(&db::attachment_dir(&dir).join("u1.png")) || !cfg!(windows));
+    }
+
+    /// 同一轮中，长笔记要分批，读不到的原件和单条超限的笔记都不能挡住后面的记录。
+    #[tokio::test]
+    async fn large_notes_and_unreadable_attachment_retry_independently() {
+        let (server, port, spub, root) = local_server("retry").await;
+        let inv = dingmi_server::admin::invite(&server.store, None).unwrap();
+        let tok: PairCode = inv.code.parse().unwrap();
+        let code = PairCode { host: "127.0.0.1".into(), port, server_public: spub, invite: String::new(), space_key: None };
+        let (ka, _) = dingmi_sync::generate_keypair().unwrap();
+        let (kb, _) = dingmi_sync::generate_keypair().unwrap();
+        let mut ca = dial(&code, &ka, Some(tok.invite)).await;
+        ca.send(&Msg::InviteNew).await.unwrap();
+        let Msg::Invited { token, .. } = ca.recv().await.unwrap() else { panic!("没有邀请码") };
+        let mut cb = dial(&code, &kb, Some(token)).await;
+        let key = [13u8; 32];
+        let (da, dbb) = (root.join("client-a"), root.join("client-b"));
+        let a = Mutex::new(db::open(&da).unwrap());
+        let b = Mutex::new(db::open(&dbb).unwrap());
+        let (too_big, missing, good) = {
+            let c = a.lock().unwrap();
+            let tx = c.unchecked_transaction().unwrap();
+            let id = db::upsert_note(&tx, &Note { title: "待拆分".into(), body: "x".repeat(MAX_MSG), ..Default::default() }).unwrap();
+            let body = "x".repeat(70 * 1024);
+            for i in 0..100 {
+                db::upsert_note(&tx, &Note { title: format!("长笔记 {i}"), body: body.clone(), ..Default::default() }).unwrap();
+            }
+            let broken = db::save_file(&tx, &da, "image/png", "", b"retry", None, None).unwrap();
+            let ok = db::save_file(&tx, &da, "image/png", "", b"first", None, None).unwrap();
+            tx.commit().unwrap();
+            (id, broken, ok)
+        };
+        let path = db::attachment_dir(&da).join(&missing);
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap()
+        };
+        #[cfg(not(windows))]
+        std::fs::remove_file(&path).unwrap();
+        let failure = push(&a, &da, &mut ca, &key).await.unwrap_err();
+        assert!(failure.contains("附件") && failure.contains("过大"), "{failure}");
+        assert_eq!(records::dirty(&a.lock().unwrap(), 10).unwrap().len(), 2);
+        assert!(pull(&b, &dbb, &mut cb, &key).await.unwrap());
+        {
+            let c = b.lock().unwrap();
+            let notes = db::list_notes(&c).unwrap();
+            assert_eq!(notes.len(), 100);
+            assert!(notes.iter().all(|n| n.body.len() == 70 * 1024));
+            assert_eq!(db::list_attachments(&c).unwrap().len(), 1);
+            assert_eq!(std::fs::read(db::attachment_dir(&dbb).join(good)).unwrap(), b"first");
+        }
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(not(windows))]
+        std::fs::write(&path, b"retry").unwrap();
+        {
+            let c = a.lock().unwrap();
+            let mut note = db::get_note(&c, too_big).unwrap().unwrap();
+            note.body = "已拆分".into();
+            db::upsert_note(&c, &note).unwrap();
+        }
+        assert_eq!(push(&a, &da, &mut ca, &key).await.unwrap(), 2);
+        assert!(pull(&b, &dbb, &mut cb, &key).await.unwrap());
+        assert_eq!(db::list_notes(&b.lock().unwrap()).unwrap().len(), 101);
+        assert_eq!(std::fs::read(db::attachment_dir(&dbb).join(missing)).unwrap(), b"retry");
+        assert!(!records::has_dirty(&a.lock().unwrap()));
+        assert_eq!(push(&a, &da, &mut ca, &key).await.unwrap(), 0);
     }
 
     /// 需求-1.0 第 17.3 节：空间满了，附件传不上去就先留在这台电脑上，文字照常推；腾出地方后附件接着传
